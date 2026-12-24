@@ -143,8 +143,8 @@ class LocalSpeechEngine(private val modelsDir: File) {
             sileroVadModelConfig = SileroVadModelConfig(
                 model = vadPath,
                 threshold = 0.5f,
-                minSilenceDuration = 0.45f,
-                minSpeechDuration = 0.25f,
+                minSilenceDuration = 0.25f,
+                minSpeechDuration = 0.15f,
                 windowSize = 512,
                 maxSpeechDuration = 12.0f
             ),

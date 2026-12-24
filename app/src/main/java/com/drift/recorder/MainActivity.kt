@@ -142,7 +142,7 @@ class MainActivity : ComponentActivity() {
         db = DriftDatabase.get(this)
         settingsStore = DriftSettingsStore(this)
         cryptoStore = CryptoAudioStore(this)
-        player = EncryptedPcmPlayer(cryptoStore)
+        player = EncryptedPcmPlayer(this, cryptoStore)
         modelDownloader = ModelDownloader(this)
         appUpdater = AppUpdater(this)
 
@@ -396,7 +396,7 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onTogglePlay = { rec ->
-                            if (playback.activeRecordingId == rec.id) {
+                            if (playback.activeRecordingId == rec.id && playback.errorMessage == null) {
                                 player.togglePlayPause()
                             } else if (!rec.audioDeleted && cryptoStore.hasAudioFile(rec.id)) {
                                 player.loadAndPlay(
@@ -407,7 +407,7 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onSeek = { rec, ms ->
-                            if (playback.activeRecordingId == rec.id) {
+                            if (playback.activeRecordingId == rec.id && playback.errorMessage == null) {
                                 player.seekTo(ms)
                             } else if (!rec.audioDeleted && cryptoStore.hasAudioFile(rec.id)) {
                                 player.loadAndPlay(

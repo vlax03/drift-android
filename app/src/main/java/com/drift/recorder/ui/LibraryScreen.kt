@@ -649,7 +649,7 @@ fun LibraryScreen(
 
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = formatMs(item.durationMs),
+                                text = formatMs(item.speechDurationMs.takeIf { it > 0L } ?: item.durationMs),
                                 color = DriftColors.InkBlack.copy(alpha = 0.55f),
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 12.sp
@@ -672,92 +672,112 @@ fun LibraryScreen(
                             ) {
                                 // Audio file block
                                 if (!item.audioDeleted) {
+                                    val noSpeechCaptured = item.transcriptionStatus != TranscriptionStatus.RECORDING &&
+                                        item.speechDurationMs == 0L && item.durationMs > 0L
+
                                     Surface(
                                         color = DriftColors.IceWash.copy(alpha = 0.45f),
                                         shape = RoundedCornerShape(10.dp),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Column(modifier = Modifier.padding(12.dp)) {
-                                            MinimalWaveformScrubber(
-                                                progress = if (itemDuration > 0L) {
-                                                    (itemPosition.toFloat() / itemDuration).coerceIn(0f, 1f)
-                                                } else 0f,
-                                                seed = item.id.hashCode(),
-                                                onScrubFraction = { frac ->
-                                                    onSeek(item, (frac * itemDuration).toLong())
-                                                },
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(34.dp)
+                                        if (noSpeechCaptured) {
+                                            Text(
+                                                text = "No speech audio saved (silence trimmed)",
+                                                color = DriftColors.InkBlack.copy(alpha = 0.6f),
+                                                fontSize = 12.sp,
+                                                modifier = Modifier.padding(12.dp)
                                             )
-                                            Spacer(Modifier.height(4.dp))
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    IconButton(
-                                                        onClick = { onSeek(item, (itemPosition - 10_000L).coerceAtLeast(0L)) },
-                                                        modifier = Modifier.size(30.dp)
-                                                    ) {
-                                                        Icon(
-                                                            Icons.Default.SkipPrevious,
-                                                            contentDescription = "Back 10s",
-                                                            tint = DriftColors.InkBlack,
-                                                            modifier = Modifier.size(18.dp)
-                                                        )
-                                                    }
-                                                    IconButton(
-                                                        onClick = { onTogglePlay(item) },
-                                                        modifier = Modifier.size(34.dp)
-                                                    ) {
-                                                        Icon(
-                                                            imageVector = if (isThisPlaying && playback.isPlaying) {
-                                                                Icons.Default.Pause
-                                                            } else {
-                                                                Icons.Default.PlayArrow
-                                                            },
-                                                            contentDescription = "Play/Pause",
-                                                            tint = DriftColors.InkBlack,
-                                                            modifier = Modifier.size(22.dp)
-                                                        )
-                                                    }
-                                                    IconButton(
-                                                        onClick = { onSeek(item, itemPosition + 10_000L) },
-                                                        modifier = Modifier.size(30.dp)
-                                                    ) {
-                                                        Icon(
-                                                            Icons.Default.SkipNext,
-                                                            contentDescription = "Forward 10s",
-                                                            tint = DriftColors.InkBlack,
-                                                            modifier = Modifier.size(18.dp)
-                                                        )
-                                                    }
-                                                }
-
+                                        } else {
+                                            Column(modifier = Modifier.padding(12.dp)) {
+                                                MinimalWaveformScrubber(
+                                                    progress = if (itemDuration > 0L) {
+                                                        (itemPosition.toFloat() / itemDuration).coerceIn(0f, 1f)
+                                                    } else 0f,
+                                                    seed = item.id.hashCode(),
+                                                    onScrubFraction = { frac ->
+                                                        onSeek(item, (frac * itemDuration).toLong())
+                                                    },
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(34.dp)
+                                                )
+                                                Spacer(Modifier.height(4.dp))
                                                 Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
                                                 ) {
-                                                    Text(
-                                                        text = "${formatMs(itemPosition)} / ${formatMs(itemDuration)}",
-                                                        color = DriftColors.InkBlack.copy(alpha = 0.65f),
-                                                        fontFamily = FontFamily.Monospace,
-                                                        fontSize = 11.sp
-                                                    )
-                                                    if (expandedSegments.isNotEmpty() &&
-                                                        item.transcriptionStatus != TranscriptionStatus.TRANSCRIBING
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        IconButton(
+                                                            onClick = { onSeek(item, (itemPosition - 10_000L).coerceAtLeast(0L)) },
+                                                            modifier = Modifier.size(30.dp)
+                                                        ) {
+                                                            Icon(
+                                                                Icons.Default.SkipPrevious,
+                                                                contentDescription = "Back 10s",
+                                                                tint = DriftColors.InkBlack,
+                                                                modifier = Modifier.size(18.dp)
+                                                            )
+                                                        }
+                                                        IconButton(
+                                                            onClick = { onTogglePlay(item) },
+                                                            modifier = Modifier.size(34.dp)
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = if (isThisPlaying && playback.isPlaying) {
+                                                                    Icons.Default.Pause
+                                                                } else {
+                                                                    Icons.Default.PlayArrow
+                                                                },
+                                                                contentDescription = "Play/Pause",
+                                                                tint = DriftColors.InkBlack,
+                                                                modifier = Modifier.size(22.dp)
+                                                            )
+                                                        }
+                                                        IconButton(
+                                                            onClick = { onSeek(item, itemPosition + 10_000L) },
+                                                            modifier = Modifier.size(30.dp)
+                                                        ) {
+                                                            Icon(
+                                                                Icons.Default.SkipNext,
+                                                                contentDescription = "Forward 10s",
+                                                                tint = DriftColors.InkBlack,
+                                                                modifier = Modifier.size(18.dp)
+                                                            )
+                                                        }
+                                                    }
+
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                                                     ) {
                                                         Text(
-                                                            text = "DROP AUDIO",
-                                                            color = DriftColors.BlueInk,
-                                                            fontSize = 10.sp,
-                                                            fontWeight = FontWeight.SemiBold,
-                                                            letterSpacing = 0.5.sp,
-                                                            modifier = Modifier.clickable { confirmAudioDelete = item }
+                                                            text = "${formatMs(itemPosition)} / ${formatMs(itemDuration)}",
+                                                            color = DriftColors.InkBlack.copy(alpha = 0.65f),
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontSize = 11.sp
                                                         )
+                                                        if (expandedSegments.isNotEmpty() &&
+                                                            item.transcriptionStatus != TranscriptionStatus.TRANSCRIBING
+                                                        ) {
+                                                            Text(
+                                                                text = "DROP AUDIO",
+                                                                color = DriftColors.BlueInk,
+                                                                fontSize = 10.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                letterSpacing = 0.5.sp,
+                                                                modifier = Modifier.clickable { confirmAudioDelete = item }
+                                                            )
+                                                        }
                                                     }
+                                                }
+                                                if (isThisPlaying && !playback.errorMessage.isNullOrBlank()) {
+                                                    Spacer(Modifier.height(4.dp))
+                                                    Text(
+                                                        text = playback.errorMessage,
+                                                        color = DriftColors.BlueInk,
+                                                        fontSize = 11.sp
+                                                    )
                                                 }
                                             }
                                         }
@@ -948,12 +968,23 @@ fun LibraryScreen(
     }
 }
 
-private fun compactStatus(item: RecordingEntity): String = when (item.transcriptionStatus) {
-    TranscriptionStatus.PENDING_CHARGE -> "Audio"
-    TranscriptionStatus.TRANSCRIBING -> "Transcribing..."
-    TranscriptionStatus.NEEDS_REVIEW -> "Review"
-    TranscriptionStatus.VERIFIED -> if (item.audioDeleted) "Text" else "Transcribed"
-    else -> "Recording"
+private fun compactStatus(item: RecordingEntity): String {
+    val base = when (item.transcriptionStatus) {
+        TranscriptionStatus.PENDING_CHARGE -> "Audio"
+        TranscriptionStatus.TRANSCRIBING -> "Transcribing..."
+        TranscriptionStatus.NEEDS_REVIEW -> "Review"
+        TranscriptionStatus.VERIFIED -> if (item.audioDeleted) "Text" else "Transcribed"
+        else -> "Recording"
+    }
+    if (!item.audioDeleted &&
+        item.transcriptionStatus != TranscriptionStatus.RECORDING &&
+        item.speechDurationMs > 0L &&
+        item.durationMs > item.speechDurationMs + 1_500L
+    ) {
+        val trimmedSec = (item.durationMs - item.speechDurationMs) / 1000L
+        return "$base · ${trimmedSec}s trimmed"
+    }
+    return base
 }
 
 @Composable

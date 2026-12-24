@@ -28,35 +28,30 @@ jobs:
       - name: Build debug APK
         run: ./gradlew assembleDebug
 
-      - name: Package V4 MVP APK & checksum
+      - name: Package V4.1 MVP APK & checksum
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.4.0-mvp.apk
-          (cd dist && sha256sum drift-v0.4.0-mvp.apk > SHA256SUMS.txt)
+          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.4.1-mvp.apk
+          (cd dist && sha256sum drift-v0.4.1-mvp.apk > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
-      - name: Publish v0.4.0 (V4 MVP)
+      - name: Publish v0.4.1 (V4 Minimalist MVP)
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v0.4.0
-          name: Drift v0.4.0 (V4 Minimalist MVP)
+          tag_name: v0.4.1
+          name: Drift v0.4.1 (V4 Minimalist MVP — Silence & Playback Fix)
           prerelease: true
           body: |
-            Minimalist **V4 MVP** for Android 10+ (`arm64-v8a`), English-only & local-first:
+            Minimalist **V4 MVP (`v0.4.1`)** for Android 10+ (`arm64-v8a`), English-only & local-first.
 
-            ### What's New in V4 (`v0.4.0`)
-            - **Minimalist Swiss UI Overhaul:**
-              - **Capture:** Clean timer, live Acoustic Horizon wave, and minimal `RECORD` / `PAUSE` / `SAVE` pills — zero redundant mic/mode banners.
-              - **Library:** Tap any capture to expand its inline audio player + speaker-labeled transcript; tap again to collapse and stop playback. Includes per-file **TRANSCRIBE / RE-TRANSCRIBE**, **DROP AUDIO** (manual cleanup), Share, and CSV export.
-              - **Settings:** All description paragraphs hidden behind compact **`?`** help bubbles with examples; Google Sheets fields tuck away cleanly when sync is off; version displayed in the footer (`Drift v0.4.0`).
-            - **Custom Titles & Color-Coded Tags:**
-              - Rename any recording/transcript in Library and assign custom color-coded tags (e.g., recurring contact names or projects) with 1-tap reuse, search support, CSV/Sheets export inclusion, and horizontal tag filter chips.
-            - **Optional Heavy Accuracy Model (>1 GB RAM):**
-              - Switch **Accuracy model** in Settings between **STD** (Parakeet TDT 0.6B v2 INT8, ~800 MB RAM) and **HEAVY** (Parakeet TDT 0.6B v2 **FP16**, ~1.22 GB download / ~1.6 GB RAM, zero quantization loss) with one-tap download and one-tap removal.
-            - **Speaker Diarization, Overlap Isolation & Controls:**
-              - Pyannote Segmentation 3.0 + 3D-Speaker ERes2Net EN global clustering + **Expected speakers (`AUTO/2/3/4`)** + **VoxLock INT8** overlapping voice isolation.
-              - Bluetooth / wired headphone action button Start/Pause toggle with **Ding / Dong** chimes.
-              - Individual power & Wi-Fi settings checklist whenever transcribing off-charger or off-Wi-Fi.
+            ### Fixes in `v0.4.1`
+            - **Library Audio Playback Fixed:**
+              - Fixed `EncryptedPcmPlayer` calling `AudioTrack.pause()` on EOF before buffered PCM finished playing to the speaker — now drains cleanly via `stop()` + `playbackHeadPosition` tracking so every clip plays all the way through and replays cleanly.
+              - Handled Tink `StreamingAeadSeekableDecryptingChannel` 0-byte reads, added transient media `AudioFocus`, immediate focus release when finishing capture, brief retry right after `SAVE`, sequential decryption fallback, and visible error/empty-audio feedback.
+            - **Silence Reduction Fixed & Verified (`SilenceTrimmer`):**
+              - Removed stacked double-hangover (`1.63s` -> `~0.35s` tail + `256ms` pre-roll), tightened Silero VAD (`minSilenceDuration = 0.25s`, `minSpeechDuration = 0.15s`), added dead-air RMS floor override and short-word energy fallback.
+              - Library now displays trimmed saved audio duration and a compact `· Xs trimmed` indicator whenever dead air is removed.
+            - **Unit-Tested:** Includes automated tests verifying >60% reduction on 20s speech+silence recordings, sticky-VAD dead-air override, 100% pure-silence trimming, short-word retention, and Tink 0-byte channel reads.
           files: |
-            dist/drift-v0.4.0-mvp.apk
+            dist/drift-v0.4.1-mvp.apk
             dist/SHA256SUMS.txt

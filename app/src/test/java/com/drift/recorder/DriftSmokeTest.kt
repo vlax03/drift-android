@@ -6,6 +6,8 @@ import com.drift.recorder.ai.ConversationDiarizer
 import com.drift.recorder.ai.LiveSpeakerTracker
 import com.drift.recorder.ai.SpeakerTurn
 import com.drift.recorder.ai.TranscriptValidator
+import com.drift.recorder.audio.EncryptedPcmPlayer
+import com.drift.recorder.audio.SilenceTrimmer
 import com.drift.recorder.data.DriftSettings
 import com.drift.recorder.data.InputValidator
 import com.drift.recorder.data.RecordingEntity
@@ -19,6 +21,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.channels.SeekableByteChannel
 
 class DriftSmokeTest {
     @Test
@@ -304,5 +308,154 @@ class DriftSmokeTest {
                 targetSpeakerId = 0
             )
         )
+    }
+
+    @Test
+    fun silenceTrimmerRemovesDeadAirAndPreservesSpeechBursts() {
+        // Simulate 20 seconds (625 frames @ 32 ms = 512 samples/frame @ 16 kHz):
+        // [0..3s) speech, [3..13s) 10s silence, [13..16s) speech, [16..20s) 4s silence
+        val frameBytes = ByteArray(1024) { 0x12 }
+        val totalFrames = 625
+        val speechRanges = listOf(0 until 94, 406 until 500) // ~3s + ~3s = ~6s speech, ~14s silence
+
+        val trimmed = SilenceTrimmer(trimEnabled = true)
+        val untrimmed = SilenceTrimmer(trimEnabled = false)
+        val timeline = mutableListOf<Pair<Long, Long>>()
+        var trimmedBytesWritten = 0L
+        var untrimmedBytesWritten = 0L
+
+        for (i in 0 until totalFrames) {
+            val isSpeech = speechRanges.any { i in it }
+            val rms = if (isSpeech) 0.12f else 0.0005f
+            val wallMs = 1_700_000_000_000L + i * 32L
+
+            trimmed.processFrame(
+                frameBytes = frameBytes,
+                frameByteLen = frameBytes.size,
+                rms = rms,
+                vadSpeech = isSpeech,
+                wallNowMs = wallMs,
+                onTimelineEntry = { off, wall -> timeline += off to wall },
+                onWriteBytes = { _, len -> trimmedBytesWritten += len }
+            )
+            untrimmed.processFrame(
+                frameBytes = frameBytes,
+                frameByteLen = frameBytes.size,
+                rms = rms,
+                vadSpeech = isSpeech,
+                wallNowMs = wallMs,
+                onTimelineEntry = { _, _ -> },
+                onWriteBytes = { _, len -> untrimmedBytesWritten += len }
+            )
+        }
+
+        // Untrimmed writes all 20s (0% reduction)
+        assertEquals(20_000L, untrimmed.inputDurationMs)
+        assertEquals(20_000L, untrimmed.savedDurationMs)
+        assertEquals(0, untrimmed.reductionPercent)
+        assertEquals(totalFrames * 1024L, untrimmedBytesWritten)
+
+        // Trimmed keeps both 3s speech bursts + 256ms pre-roll (burst 2) + 2x 96ms hangover (~6.45s saved, >65% reduced!)
+        assertEquals(20_000L, trimmed.inputDurationMs)
+        assertTrue("Expected >= 60% silence reduction, got ${trimmed.reductionPercent}%", trimmed.reductionPercent >= 60)
+        assertTrue("Expected trimmed saved audio < 7500ms, got ${trimmed.savedDurationMs}ms", trimmed.savedDurationMs in 6_000L..7_500L)
+        assertTrue("Expected > 12s silence removed, got ${trimmed.trimmedDurationMs}ms", trimmed.trimmedDurationMs >= 12_500L)
+        assertTrue(trimmedBytesWritten < untrimmedBytesWritten / 2)
+        // Two distinct speech bursts produce 2 timeline anchors
+        assertEquals(2, timeline.size)
+    }
+
+    @Test
+    fun silenceTrimmerRmsFloorOverridesStickyVadOnDeadAir() {
+        val frameBytes = ByteArray(1024)
+        val trimmer = SilenceTrimmer(trimEnabled = true)
+
+        // Simulate 5 seconds (156 frames) of near-zero dead air where VAD stays stuck `true`
+        for (i in 0 until 156) {
+            trimmer.processFrame(
+                frameBytes = frameBytes,
+                frameByteLen = frameBytes.size,
+                rms = 0.0004f,
+                vadSpeech = true,
+                wallNowMs = 1_000L + i * 32L,
+                onTimelineEntry = { _, _ -> },
+                onWriteBytes = { _, _ -> }
+            )
+        }
+
+        // RMS floor override should cut dead air off after 256ms + 96ms hangover -> >90% trimmed
+        assertTrue("Expected >= 90% reduction on sticky VAD dead air, got ${trimmer.reductionPercent}%", trimmer.reductionPercent >= 90)
+        assertTrue("Saved audio should be < 500ms, got ${trimmer.savedDurationMs}ms", trimmer.savedDurationMs < 500L)
+    }
+
+    @Test
+    fun silenceTrimmerCapturesShortWordViaEnergyFallbackAndDropsPureSilence() {
+        val frameBytes = ByteArray(1024)
+
+        // 1. Pure silence (15 seconds = 468 frames) -> 0 bytes written, 100% trimmed
+        val pureSilence = SilenceTrimmer(trimEnabled = true)
+        for (i in 0 until 468) {
+            pureSilence.processFrame(
+                frameBytes = frameBytes,
+                frameByteLen = frameBytes.size,
+                rms = 0.0002f,
+                vadSpeech = false,
+                wallNowMs = i * 32L,
+                onTimelineEntry = { _, _ -> },
+                onWriteBytes = { _, _ -> }
+            )
+        }
+        assertEquals(0L, pureSilence.savedDurationMs)
+        assertEquals(100, pureSilence.reductionPercent)
+
+        // 2. Short 160ms crisp word (5 frames, rms = 0.08f) before VAD triggers -> still preserved
+        val shortWord = SilenceTrimmer(trimEnabled = true)
+        for (i in 0 until 20) {
+            val loud = i in 10 until 15
+            shortWord.processFrame(
+                frameBytes = frameBytes,
+                frameByteLen = frameBytes.size,
+                rms = if (loud) 0.08f else 0.0002f,
+                vadSpeech = false,
+                wallNowMs = i * 32L,
+                onTimelineEntry = { _, _ -> },
+                onWriteBytes = { _, _ -> }
+            )
+        }
+        assertTrue("Short word should be preserved (>150ms), got ${shortWord.savedDurationMs}ms", shortWord.savedDurationMs >= 160L)
+    }
+
+    @Test
+    fun encryptedPlayerChannelReadRetriesZeroByteTinkReads() {
+        val payload = byteArrayOf(0x01, 0x02, 0x03, 0x04)
+        var callCount = 0
+        val fakeChannel = object : SeekableByteChannel {
+            private var open = true
+            private var pos = 0L
+            override fun read(dst: ByteBuffer): Int {
+                callCount += 1
+                // Simulate Tink returning 0 on first 2 calls (header/segment load), then payload, then EOF
+                if (callCount <= 2) return 0
+                if (pos >= payload.size) return -1
+                dst.put(payload)
+                pos = payload.size.toLong()
+                return payload.size
+            }
+            override fun write(src: ByteBuffer): Int = throw UnsupportedOperationException()
+            override fun position(): Long = pos
+            override fun position(newPosition: Long): SeekableByteChannel { pos = newPosition; return this }
+            override fun size(): Long = payload.size.toLong()
+            override fun truncate(size: Long): SeekableByteChannel = throw UnsupportedOperationException()
+            override fun isOpen(): Boolean = open
+            override fun close() { open = false }
+        }
+
+        val buf = ByteBuffer.allocate(16)
+        val firstRead = EncryptedPcmPlayer.readChannelWithZeroRetry(fakeChannel, buf)
+        assertEquals(4, firstRead)
+        assertEquals(3, callCount)
+
+        val eofRead = EncryptedPcmPlayer.readChannelWithZeroRetry(fakeChannel, buf)
+        assertEquals(-1, eofRead)
     }
 }

@@ -59,7 +59,6 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.text.SimpleDateFormat
-import java.util.ArrayDeque
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -402,6 +401,7 @@ class CaptureService : Service() {
                         }
                         cryptoStore.writeTimelineIndex(sessionId, timelineEntries)
                         inputRouter.releaseRouting()
+                        releaseFocusAndWakeLock()
 
                         if (chargeOnly) {
                             dao.finalizeCapture(
@@ -605,14 +605,7 @@ class CaptureService : Service() {
         val floatBuffer = FloatArray(chunkSamples)
         val byteBuffer = ByteArray(chunkSamples * 2)
 
-        // Pre-roll ring buffer (15 frames = 480ms) ensures sentence starts are never clipped
-        val preRollMaxFrames = 15
-        val preRoll = ArrayDeque<ByteArray>(preRollMaxFrames)
-        var hangoverFrames = 0
-        val hangoverMaxFrames = 22 // ~704ms tail after speech ends
-        var inSpeechBurst = false
-
-        var writtenSamples = 0L
+        val trimmer = SilenceTrimmer(trimEnabled = trimSilence)
         var lastStorageCheckMs = startTime
 
         var recorder: AudioRecord? = createAudioRecord(chunkSamples)
@@ -637,9 +630,7 @@ class CaptureService : Service() {
                         runCatching { recorder.stop(); recorder.release() }
                         recorder = null
                         inputRouter.releaseRouting()
-                        preRoll.clear()
-                        hangoverFrames = 0
-                        inSpeechBurst = false
+                        trimmer.resetBurstState()
                         if (_state.value.isPausedByUser && settingsStore.current.audioCuesEnabled) {
                             AudioCuePlayer.playDong()
                         }
@@ -679,8 +670,7 @@ class CaptureService : Service() {
                 }
                 val rms = sqrt(sumSq / read).toFloat().coerceIn(0f, 1f)
                 val wallNow = System.currentTimeMillis()
-                val elapsed = wallNow - startTime
-                val audioOffsetMs = (writtenSamples * 1000L) / 16_000L
+                val audioOffsetMs = trimmer.savedDurationMs
                 val vadSamples = if (read == chunkSamples) floatBuffer else floatBuffer.copyOf(read)
 
                 val (isSpeech, utterances) = speechEngine.acceptAudioForVad(vadSamples, audioOffsetMs, wallNow)
@@ -689,47 +679,27 @@ class CaptureService : Service() {
                 }
 
                 val frameByteLen = read * 2
-                if (!trimSilence) {
-                    if (timelineEntries.isEmpty()) {
-                        timelineEntries += 0L to wallNow
+                val wroteFrame = trimmer.processFrame(
+                    frameBytes = byteBuffer,
+                    frameByteLen = frameByteLen,
+                    rms = rms,
+                    vadSpeech = isSpeech,
+                    wallNowMs = wallNow,
+                    onTimelineEntry = { offsetMs, wallMs ->
+                        timelineEntries += offsetMs to wallMs
+                    },
+                    onWriteBytes = { bytes, len ->
+                        encryptedOut.write(bytes, 0, len)
                     }
-                    encryptedOut.write(byteBuffer, 0, frameByteLen)
-                    writtenSamples += read
-                } else {
-                    if (isSpeech) {
-                        if (!inSpeechBurst) {
-                            inSpeechBurst = true
-                            val preRollMs = (preRoll.sumOf { it.size } / 32L)
-                            timelineEntries += ((writtenSamples * 1000L) / 16_000L) to (wallNow - preRollMs)
-                            while (preRoll.isNotEmpty()) {
-                                val prev = preRoll.removeFirst()
-                                encryptedOut.write(prev)
-                                writtenSamples += (prev.size / 2)
-                            }
-                        }
-                        hangoverFrames = hangoverMaxFrames
-                        encryptedOut.write(byteBuffer, 0, frameByteLen)
-                        writtenSamples += read
-                    } else if (hangoverFrames > 0) {
-                        hangoverFrames -= 1
-                        encryptedOut.write(byteBuffer, 0, frameByteLen)
-                        writtenSamples += read
-                        if (hangoverFrames == 0) {
-                            inSpeechBurst = false
-                        }
-                    } else {
-                        // Silence skipped from disk; keep rolling pre-roll buffer in RAM
-                        if (preRoll.size >= preRollMaxFrames) preRoll.removeFirst()
-                        preRoll.addLast(byteBuffer.copyOf(frameByteLen))
-                    }
-                }
+                )
 
-                val savedMs = (writtenSamples * 1000L) / 16_000L
+                val savedMs = trimmer.savedDurationMs
+                val activeElapsedMs = trimmer.inputDurationMs
                 _state.update {
                     it.copy(
-                        rmsAmplitude = if (isSpeech) rms else rms * 0.15f,
-                        isSpeechActive = isSpeech,
-                        elapsedMs = elapsed,
+                        rmsAmplitude = if (wroteFrame) rms else rms * 0.15f,
+                        isSpeechActive = wroteFrame,
+                        elapsedMs = activeElapsedMs,
                         speechSavedMs = savedMs
                     )
                 }
@@ -737,7 +707,7 @@ class CaptureService : Service() {
         } finally {
             runCatching { recorder?.stop(); recorder?.release() }
         }
-        return (writtenSamples * 1000L) / 16_000L
+        return trimmer.savedDurationMs
     }
 
     private fun requestAudioFocus() {
