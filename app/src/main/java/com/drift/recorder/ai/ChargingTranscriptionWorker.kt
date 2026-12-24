@@ -238,6 +238,7 @@ class ChargingTranscriptionWorker(
                     expectedSpeakers = settings.expectedSpeakers,
                     enableSpeakerId = settings.speakerIdEnabled,
                     isolateOverlappingSpeech = settings.isolateOverlappingSpeech,
+                    useHeavyAsrModel = settings.useHeavyAsrModel,
                     isCancelled = { isStopped }
                 )
                 if (!ok) return false to emptyList()

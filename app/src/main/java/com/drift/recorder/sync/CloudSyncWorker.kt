@@ -172,6 +172,7 @@ class CloudSyncWorker(
                 if (secret.isNotBlank()) put("secret", secret)
                 put("recordingId", recording.id)
                 put("title", recording.title)
+                put("tag", recording.tagLabel ?: "")
                 put("date", dateFmt.format(createdDate))
                 put("time", timeFmt.format(createdDate))
                 put("createdAtMs", recording.createdAtMs)

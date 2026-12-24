@@ -63,6 +63,7 @@ class ConversationDiarizer(
         expectedSpeakers: Int,
         enableSpeakerId: Boolean,
         isolateOverlappingSpeech: Boolean,
+        useHeavyAsrModel: Boolean = false,
         isCancelled: () -> Boolean
     ): Pair<Boolean, List<SegmentEntity>> = withContext(Dispatchers.Default) {
         if (samples.isEmpty()) return@withContext true to emptyList()
@@ -92,16 +93,22 @@ class ConversationDiarizer(
             isCancelled = isCancelled
         ) ?: return@withContext false to emptyList()
 
-        // Stage 3: Transcribe every clean / voice-isolated clip with NVIDIA Parakeet TDT 0.6B v2 INT8
+        // Stage 3: Transcribe every clean / voice-isolated clip with Parakeet TDT 0.6B v2 (FP16 or INT8)
         val parakeetDir = File(modelsDir, "parakeet")
+        val fp16Dir = File(modelsDir, "parakeet_fp16")
+        val useFp16 = useHeavyAsrModel &&
+            File(fp16Dir, "encoder.fp16.onnx").exists() &&
+            File(fp16Dir, "decoder.fp16.onnx").exists() &&
+            File(fp16Dir, "joiner.fp16.onnx").exists()
+
         val recognizer = OfflineRecognizer(
             assetManager = null,
             config = OfflineRecognizerConfig(
                 modelConfig = OfflineModelConfig(
                     transducer = OfflineTransducerModelConfig(
-                        encoder = File(parakeetDir, "encoder.int8.onnx").absolutePath,
-                        decoder = File(parakeetDir, "decoder.int8.onnx").absolutePath,
-                        joiner = File(parakeetDir, "joiner.int8.onnx").absolutePath
+                        encoder = if (useFp16) File(fp16Dir, "encoder.fp16.onnx").absolutePath else File(parakeetDir, "encoder.int8.onnx").absolutePath,
+                        decoder = if (useFp16) File(fp16Dir, "decoder.fp16.onnx").absolutePath else File(parakeetDir, "decoder.int8.onnx").absolutePath,
+                        joiner = if (useFp16) File(fp16Dir, "joiner.fp16.onnx").absolutePath else File(parakeetDir, "joiner.int8.onnx").absolutePath
                     ),
                     tokens = File(parakeetDir, "tokens.txt").absolutePath,
                     modelType = "nemo_transducer",

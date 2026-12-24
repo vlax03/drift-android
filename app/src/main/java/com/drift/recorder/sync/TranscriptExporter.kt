@@ -21,6 +21,9 @@ object TranscriptExporter {
         val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
         val sb = StringBuilder()
         sb.appendLine(recording.title)
+        if (!recording.tagLabel.isNullOrBlank()) {
+            sb.appendLine("Tag: ${recording.tagLabel}")
+        }
         sb.appendLine("Recorded: ${dateFmt.format(Date(recording.createdAtMs))} · Source: ${recording.inputSource}")
         if (!recording.validationSummary.isNullOrBlank()) {
             sb.appendLine(recording.validationSummary)
@@ -37,13 +40,14 @@ object TranscriptExporter {
         val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
         val sb = StringBuilder()
-        sb.appendLine("Date,Time,Recording,Input,Speaker,Transcript")
+        sb.appendLine("Date,Time,Recording,Tag,Input,Speaker,Transcript")
         segments.forEach { seg ->
             val wallMs = if (seg.wallClockMs > 0L) seg.wallClockMs else (recording.createdAtMs + seg.timestampMs)
             val d = Date(wallMs)
             sb.append(csvEscape(dateFmt.format(d))).append(',')
             sb.append(csvEscape(timeFmt.format(d))).append(',')
             sb.append(csvEscape(recording.title)).append(',')
+            sb.append(csvEscape(recording.tagLabel ?: "")).append(',')
             sb.append(csvEscape(recording.inputSource)).append(',')
             sb.append(csvEscape(seg.speakerLabel)).append(',')
             sb.appendLine(csvEscape(seg.originalText))

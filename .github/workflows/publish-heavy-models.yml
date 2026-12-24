@@ -1,0 +1,42 @@
+name: Publish Heavy FP16 Speech Model (models-v3-heavy)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-heavy-model:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download & verify NVIDIA Parakeet TDT 0.6B v2 FP16
+        run: |
+          set -euo pipefail
+          mkdir -p models_heavy
+
+          curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-fp16.tar.bz2" \
+            -o /tmp/parakeet-fp16.tar.bz2
+          tar -xjf /tmp/parakeet-fp16.tar.bz2 -C /tmp
+          cp /tmp/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-fp16/encoder.fp16.onnx models_heavy/
+          cp /tmp/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-fp16/decoder.fp16.onnx models_heavy/
+          cp /tmp/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-fp16/joiner.fp16.onnx models_heavy/
+          rm -rf /tmp/parakeet-fp16.tar.bz2 /tmp/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-fp16
+
+          cat <<'EOF' > /tmp/expected_heavy.sha256
+          bb1cc16e8223472b36bd637e2f77725d62b9895eaf609fec6cc91183e2753e38  models_heavy/encoder.fp16.onnx
+          45b04b71eb29dddeeb560e13a515291615bc541f8f5e9e336004956c0ce1a538  models_heavy/decoder.fp16.onnx
+          5d9d840eff9a3f3724ebce6d84c52038ee4664a08955c5a69d277f2d9733f9b1  models_heavy/joiner.fp16.onnx
+          EOF
+          sha256sum -c /tmp/expected_heavy.sha256
+
+      - name: Publish models-v3-heavy GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: models-v3-heavy
+          name: Drift Heavy Accuracy Model — Parakeet TDT 0.6B v2 FP16
+          body: Optional full-precision FP16 NVIDIA Parakeet TDT 0.6B v2 weights (~1.22 GB disk, ~1.6 GB RAM) with zero INT8 quantization loss for maximum transcription accuracy.
+          files: |
+            models_heavy/encoder.fp16.onnx
+            models_heavy/decoder.fp16.onnx
+            models_heavy/joiner.fp16.onnx

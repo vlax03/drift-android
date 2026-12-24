@@ -314,7 +314,7 @@ class CaptureService : Service() {
                 isChargeOnlyMode = chargeOnly,
                 elapsedMs = 0L,
                 speechSavedMs = 0L,
-                statusNote = if (chargeOnly) "Power-saver mode · loading VAD..." else "Loading English speech & speaker models...",
+                statusNote = null,
                 chunks = emptyList()
             )
         }
@@ -342,18 +342,17 @@ class CaptureService : Service() {
                 )
 
                 if (chargeOnly) {
-                    // All-day mode: load ONLY 640 KB Silero VAD; keep Moonshine + SpeakerNet unloaded!
+                    // All-day mode: load ONLY 640 KB Silero VAD; keep Parakeet + Speaker models unloaded!
                     speechEngine.initializeVadOnly()
                     speechEngine.resetSessionState(currentSettings.expectedSpeakers)
-                    _state.update {
-                        it.copy(statusNote = "Recording · press headphone button to pause (transcribes on charge)")
-                    }
+                    _state.update { it.copy(statusNote = null) }
                 } else {
-                    speechEngine.initializeRecognition(enableSpeakerId = currentSettings.speakerIdEnabled)
+                    speechEngine.initializeRecognition(
+                        enableSpeakerId = currentSettings.speakerIdEnabled,
+                        useHeavyAsrModel = currentSettings.useHeavyAsrModel
+                    )
                     speechEngine.resetSessionState(currentSettings.expectedSpeakers)
-                    _state.update {
-                        it.copy(statusNote = "Live English + Speaker ID · press headphone button to pause")
-                    }
+                    _state.update { it.copy(statusNote = null) }
 
                     sttJob = serviceScope.launch {
                         for (utterance in utteranceQueue) {
@@ -412,9 +411,7 @@ class CaptureService : Service() {
                                 status = TranscriptionStatus.PENDING_CHARGE
                             )
                             ChargingTranscriptionWorker.scheduleWhenCharging(applicationContext, settingsStore.current)
-                            _state.update {
-                                it.copy(statusNote = "Saved · will transcribe automatically when plugged in")
-                            }
+                            _state.update { it.copy(statusNote = null) }
                         } else {
                             dao.finalizeCapture(
                                 id = sessionId,
@@ -424,8 +421,6 @@ class CaptureService : Service() {
                             )
                             speechEngine.releaseRecognitionOnly()
                             validateAndCleanLiveSession(sessionId, speechSavedMs, totalElapsed)
-                            // If Speaker ID is enabled and audio was kept, offer global Pyannote + VoxLock
-                            // refinement automatically when plugged in or via Library -> Re-transcribe.
                         }
                     }
                 }
@@ -491,7 +486,7 @@ class CaptureService : Service() {
             if (settings.cloudSyncEnabled) {
                 CloudSyncWorker.schedule(applicationContext, settings)
             }
-            _state.update { it.copy(statusNote = validation.summary) }
+            _state.update { it.copy(statusNote = null) }
         } else {
             dao.updateTranscriptionResult(
                 id = sessionId,
@@ -501,7 +496,7 @@ class CaptureService : Service() {
                 audioBytesFreed = 0L,
                 syncStatus = SyncStatus.NOT_SYNCED
             )
-            _state.update { it.copy(statusNote = "${validation.summary} (audio kept safely)") }
+            _state.update { it.copy(statusNote = null) }
         }
     }
 
@@ -524,11 +519,7 @@ class CaptureService : Service() {
                 isRecording = !nowPaused,
                 rmsAmplitude = if (nowPaused) 0f else it.rmsAmplitude,
                 isSpeechActive = if (nowPaused) false else it.isSpeechActive,
-                statusNote = if (nowPaused) {
-                    "Paused · press headphone button to resume"
-                } else {
-                    if (it.isChargeOnlyMode) "Recording · press headphone button to pause" else "Live English + Speaker ID"
-                }
+                statusNote = null
             )
         }
 

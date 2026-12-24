@@ -165,12 +165,22 @@ class DriftSmokeTest {
 
     @Test
     fun csvExporterAndWebhookValidationWorkCorrectly() {
-        val rec = RecordingEntity("rec-3", "Standup", 1_700_000_000_000L, 10_000L, 8_000L, "BT HEADSET")
+        val rec = RecordingEntity(
+            id = "rec-3",
+            title = "Standup",
+            createdAtMs = 1_700_000_000_000L,
+            durationMs = 10_000L,
+            speechDurationMs = 8_000L,
+            inputSource = "BT HEADSET",
+            tagLabel = "Client Sync",
+            tagColorHex = "#3B82F6"
+        )
         val segs = listOf(
             SegmentEntity(1, "rec-3", 500L, 1_700_000_000_500L, "Alex", "He said \"ship it\" today.")
         )
         val csv = TranscriptExporter.formatAsCsv(rec, segs)
-        assertTrue(csv.startsWith("Date,Time,Recording,Input,Speaker,Transcript"))
+        assertTrue(csv.startsWith("Date,Time,Recording,Tag,Input,Speaker,Transcript"))
+        assertTrue(csv.contains("\"Client Sync\""))
         assertTrue(csv.contains("\"Alex\""))
         assertTrue(csv.contains("\"He said \"\"ship it\"\" today.\""))
 

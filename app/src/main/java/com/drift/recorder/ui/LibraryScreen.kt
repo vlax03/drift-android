@@ -1,13 +1,16 @@
 package com.drift.recorder.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,14 +20,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -38,7 +43,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -53,10 +57,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.drift.recorder.audio.PlaybackState
@@ -69,28 +75,77 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 
+private data class TagSwatch(val name: String, val hex: String)
+
+private val TagPalette = listOf(
+    TagSwatch("Sky", "#3B82F6"),
+    TagSwatch("Emerald", "#10B981"),
+    TagSwatch("Amber", "#F59E0B"),
+    TagSwatch("Rose", "#F43F5E"),
+    TagSwatch("Violet", "#8B5CF6"),
+    TagSwatch("Slate", "#64748B")
+)
+
+private fun parseTagColor(hex: String?): Color {
+    if (hex.isNullOrBlank()) return DriftColors.AcousticBlue
+    return runCatching { Color(android.graphics.Color.parseColor(hex)) }
+        .getOrDefault(DriftColors.AcousticBlue)
+}
+
 @Composable
 fun LibraryScreen(
     recordings: List<RecordingEntity>,
-    selectedRecording: RecordingEntity?,
-    segments: List<SegmentEntity>,
+    expandedRecordingId: String?,
+    expandedSegments: List<SegmentEntity>,
     playback: PlaybackState,
     searchQuery: String,
     onSearchChange: (String) -> Unit,
-    onSelectRecording: (RecordingEntity) -> Unit,
+    onToggleExpandRecording: (RecordingEntity) -> Unit,
     onDeleteRecording: (RecordingEntity) -> Unit,
     onDeleteAudioOnly: (RecordingEntity) -> Unit,
-    onTogglePlay: () -> Unit,
-    onSeek: (Long) -> Unit,
+    onTogglePlay: (RecordingEntity) -> Unit,
+    onSeek: (RecordingEntity, Long) -> Unit,
     onTranscribeRecording: (RecordingEntity) -> Unit,
     onRenameSpeaker: (recordingId: String, oldLabel: String, newLabel: String) -> Unit,
+    onUpdateTitleAndTag: (recordingId: String, title: String, tagLabel: String?, tagColorHex: String?) -> Unit,
     onShareText: (RecordingEntity, List<SegmentEntity>) -> Unit,
     onExportCsv: (RecordingEntity, List<SegmentEntity>) -> Unit
 ) {
     var showSearch by remember { mutableStateOf(false) }
+    var selectedTagFilter by remember { mutableStateOf<String?>(null) }
     var renameTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var renameInput by remember { mutableStateOf("") }
+    var editTarget by remember { mutableStateOf<RecordingEntity?>(null) }
+    var editTitleInput by remember { mutableStateOf("") }
+    var editTagInput by remember { mutableStateOf("") }
+    var editTagColorHex by remember { mutableStateOf(TagPalette.first().hex) }
     var confirmAudioDelete by remember { mutableStateOf<RecordingEntity?>(null) }
+    var confirmFullDelete by remember { mutableStateOf<RecordingEntity?>(null) }
+    val clockFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
+
+    val availableTags = remember(recordings) {
+        val seen = LinkedHashMap<String, Pair<String, String?>>()
+        for (rec in recordings) {
+            val label = rec.tagLabel?.trim().orEmpty()
+            if (label.isNotEmpty()) {
+                val key = label.lowercase(Locale.US)
+                if (!seen.containsKey(key)) {
+                    seen[key] = label to rec.tagColorHex
+                }
+            }
+        }
+        seen.values.sortedBy { it.first.lowercase(Locale.US) }
+    }
+
+    val activeTagFilter = remember(selectedTagFilter, availableTags) {
+        val current = selectedTagFilter ?: return@remember null
+        if (availableTags.any { it.first.equals(current, ignoreCase = true) }) current else null
+    }
+
+    val displayedRecordings = remember(recordings, activeTagFilter) {
+        if (activeTagFilter == null) recordings
+        else recordings.filter { it.tagLabel?.trim().equals(activeTagFilter, ignoreCase = true) }
+    }
 
     renameTarget?.let { (recordingId, oldLabel) ->
         AlertDialog(
@@ -109,7 +164,7 @@ fun LibraryScreen(
                     value = renameInput,
                     onValueChange = { renameInput = it },
                     singleLine = true,
-                    placeholder = { Text("Enter name (e.g. Alex)") }
+                    placeholder = { Text("Name") }
                 )
             },
             confirmButton = {
@@ -133,13 +188,150 @@ fun LibraryScreen(
         )
     }
 
+    editTarget?.let { rec ->
+        AlertDialog(
+            onDismissRequest = { editTarget = null },
+            containerColor = DriftColors.CanvasWhite,
+            title = {
+                Text(
+                    text = "Edit capture",
+                    color = DriftColors.InkBlack,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = editTitleInput,
+                        onValueChange = { editTitleInput = it },
+                        label = { Text("Title", fontSize = 12.sp) },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = DriftColors.InkBlack,
+                            unfocusedBorderColor = DriftColors.Hairline,
+                            focusedTextColor = DriftColors.InkBlack,
+                            unfocusedTextColor = DriftColors.InkBlack
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = editTagInput,
+                        onValueChange = { editTagInput = it },
+                        label = { Text("Tag (optional)", fontSize = 12.sp) },
+                        placeholder = { Text("e.g. Alex, Standup, Client", fontSize = 13.sp) },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = DriftColors.InkBlack,
+                            unfocusedBorderColor = DriftColors.Hairline,
+                            focusedTextColor = DriftColors.InkBlack,
+                            unfocusedTextColor = DriftColors.InkBlack
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (availableTags.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(availableTags, key = { it.first }) { (label, hex) ->
+                                val tagColor = parseTagColor(hex)
+                                val selected = editTagInput.trim().equals(label, ignoreCase = true)
+                                Surface(
+                                    color = if (selected) DriftColors.InkBlack else DriftColors.CanvasWhite,
+                                    shape = RoundedCornerShape(14.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) DriftColors.InkBlack else DriftColors.Hairline
+                                    ),
+                                    modifier = Modifier.clickable {
+                                        editTagInput = label
+                                        if (!hex.isNullOrBlank()) editTagColorHex = hex
+                                    }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .background(tagColor, CircleShape)
+                                        )
+                                        Text(
+                                            text = label,
+                                            color = if (selected) DriftColors.CanvasWhite else DriftColors.InkBlack,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TagPalette.forEach { swatch ->
+                            val swatchColor = parseTagColor(swatch.hex)
+                            val isSelected = editTagColorHex.equals(swatch.hex, ignoreCase = true)
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .border(
+                                        width = if (isSelected) 2.dp else 0.dp,
+                                        color = if (isSelected) DriftColors.InkBlack else Color.Transparent,
+                                        shape = CircleShape
+                                    )
+                                    .padding(3.dp)
+                                    .background(swatchColor, CircleShape)
+                                    .clickable { editTagColorHex = swatch.hex }
+                            )
+                        }
+                        if (editTagInput.isNotBlank()) {
+                            Spacer(Modifier.weight(1f))
+                            Text(
+                                text = "CLEAR TAG",
+                                color = DriftColors.InkBlack.copy(alpha = 0.55f),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.clickable { editTagInput = "" }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val cleanedTitle = editTitleInput.trim().ifEmpty { rec.title }
+                        val cleanedTag = editTagInput.trim().takeIf { it.isNotEmpty() }
+                        val cleanedColor = if (cleanedTag != null) editTagColorHex else null
+                        onUpdateTitleAndTag(rec.id, cleanedTitle, cleanedTag, cleanedColor)
+                        editTarget = null
+                    }
+                ) {
+                    Text("SAVE", color = DriftColors.BlueInk, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editTarget = null }) {
+                    Text("CANCEL", color = DriftColors.InkBlack)
+                }
+            }
+        )
+    }
+
     confirmAudioDelete?.let { rec ->
         AlertDialog(
             onDismissRequest = { confirmAudioDelete = null },
             containerColor = DriftColors.CanvasWhite,
             title = {
                 Text(
-                    text = "Delete audio file only?",
+                    text = "Delete audio only?",
                     color = DriftColors.InkBlack,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.SemiBold
@@ -147,10 +339,9 @@ fun LibraryScreen(
             },
             text = {
                 Text(
-                    text = "This removes the encrypted audio for \"${rec.title}\" to free storage while keeping the full searchable transcript.",
-                    color = DriftColors.InkBlack.copy(alpha = 0.75f),
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp
+                    text = "Removes the audio file for \"${rec.title}\" and keeps its transcript.",
+                    color = DriftColors.InkBlack.copy(alpha = 0.7f),
+                    fontSize = 13.sp
                 )
             },
             confirmButton = {
@@ -165,7 +356,44 @@ fun LibraryScreen(
             },
             dismissButton = {
                 TextButton(onClick = { confirmAudioDelete = null }) {
-                    Text("KEEP AUDIO", color = DriftColors.InkBlack)
+                    Text("CANCEL", color = DriftColors.InkBlack)
+                }
+            }
+        )
+    }
+
+    confirmFullDelete?.let { rec ->
+        AlertDialog(
+            onDismissRequest = { confirmFullDelete = null },
+            containerColor = DriftColors.CanvasWhite,
+            title = {
+                Text(
+                    text = "Delete recording?",
+                    color = DriftColors.InkBlack,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    text = "Permanently deletes \"${rec.title}\" and its transcript.",
+                    color = DriftColors.InkBlack.copy(alpha = 0.7f),
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteRecording(rec)
+                        confirmFullDelete = null
+                    }
+                ) {
+                    Text("DELETE", color = DriftColors.BlueInk, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmFullDelete = null }) {
+                    Text("CANCEL", color = DriftColors.InkBlack)
                 }
             }
         )
@@ -183,22 +411,27 @@ fun LibraryScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "RECORDINGS",
+                text = "LIBRARY",
                 color = DriftColors.InkBlack,
-                fontSize = 18.sp,
+                fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
-                letterSpacing = 1.4.sp
+                letterSpacing = 1.6.sp
             )
-            IconButton(onClick = { showSearch = !showSearch }) {
+            IconButton(
+                onClick = {
+                    showSearch = !showSearch
+                    if (!showSearch) onSearchChange("")
+                }
+            ) {
                 Icon(Icons.Default.Search, contentDescription = "Search", tint = DriftColors.InkBlack)
             }
         }
 
-        if (showSearch) {
+        AnimatedVisibility(visible = showSearch) {
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = onSearchChange,
-                placeholder = { Text("Search transcripts or speakers...", fontSize = 14.sp) },
+                placeholder = { Text("Search title, tag, or transcript...", fontSize = 14.sp) },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = DriftColors.InkBlack,
@@ -212,342 +445,467 @@ fun LibraryScreen(
             )
         }
 
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(0.38f)
-        ) {
-            items(recordings, key = { it.id }) { item ->
-                val isSelected = selectedRecording?.id == item.id
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onSelectRecording(item) }
-                        .padding(vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (isSelected) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .background(DriftColors.AcousticBlue, CircleShape)
-                        )
-                        Spacer(Modifier.width(10.dp))
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = item.title,
-                            color = DriftColors.InkBlack,
-                            fontSize = 15.sp,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = statusBadge(item),
-                                color = DriftColors.BlueInk,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.6.sp
-                            )
-                            if (item.syncStatus == SyncStatus.SYNCED) {
-                                Icon(
-                                    Icons.Default.CloudDone,
-                                    contentDescription = "Synced",
-                                    tint = DriftColors.BlueInk,
-                                    modifier = Modifier.size(13.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    if (!item.audioDeleted && item.transcriptionStatus != TranscriptionStatus.TRANSCRIBING) {
-                        IconButton(
-                            onClick = { onTranscribeRecording(item) },
-                            modifier = Modifier.size(30.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.GraphicEq,
-                                contentDescription = "Transcribe this recording",
-                                tint = DriftColors.BlueInk,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-
-                    Text(
-                        text = formatMs(item.durationMs),
-                        color = DriftColors.InkBlack.copy(alpha = 0.65f),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    IconButton(
-                        onClick = { onDeleteRecording(item) },
-                        modifier = Modifier.size(28.dp)
+        if (availableTags.isNotEmpty()) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp)
+            ) {
+                item(key = "tag-all") {
+                    val isAll = activeTagFilter == null
+                    Surface(
+                        color = if (isAll) DriftColors.InkBlack else DriftColors.CanvasWhite,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, if (isAll) DriftColors.InkBlack else DriftColors.Hairline),
+                        modifier = Modifier.clickable { selectedTagFilter = null }
                     ) {
-                        Icon(
-                            Icons.Default.DeleteOutline,
-                            contentDescription = "Delete recording",
-                            tint = DriftColors.InkBlack.copy(alpha = 0.45f),
-                            modifier = Modifier.size(18.dp)
+                        Text(
+                            text = "ALL",
+                            color = if (isAll) DriftColors.CanvasWhite else DriftColors.InkBlack,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.6.sp,
+                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
                         )
                     }
                 }
-                HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp)
+                items(availableTags, key = { "tag-${it.first}" }) { (label, hex) ->
+                    val isSelected = activeTagFilter.equals(label, ignoreCase = true)
+                    val dotColor = parseTagColor(hex)
+                    Surface(
+                        color = if (isSelected) DriftColors.InkBlack else DriftColors.CanvasWhite,
+                        shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, if (isSelected) DriftColors.InkBlack else DriftColors.Hairline),
+                        modifier = Modifier.clickable {
+                            selectedTagFilter = if (isSelected) null else label
+                        }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .background(dotColor, CircleShape)
+                            )
+                            Text(
+                                text = label,
+                                color = if (isSelected) DriftColors.CanvasWhite else DriftColors.InkBlack,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
             }
         }
 
-        HorizontalDivider(color = DriftColors.InkBlack, thickness = 1.dp)
-
-        if (selectedRecording == null) {
+        if (displayedRecordings.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.62f),
+                    .weight(1f),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "Select a recording to play, transcribe, rename speakers, or export",
-                    color = DriftColors.InkBlack.copy(alpha = 0.5f),
-                    fontSize = 13.sp
+                    text = if (activeTagFilter != null) "No captures tagged \"$activeTagFilter\"" else "No captures yet",
+                    color = DriftColors.InkBlack.copy(alpha = 0.4f),
+                    fontSize = 14.sp
                 )
             }
         } else {
-            Column(
+            LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.62f)
-                    .padding(top = 12.dp)
+                    .weight(1f)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = selectedRecording.title,
-                            color = DriftColors.InkBlack,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        if (!selectedRecording.validationSummary.isNullOrBlank()) {
-                            Text(
-                                text = selectedRecording.validationSummary,
-                                color = DriftColors.BlueInk,
-                                fontSize = 11.sp
-                            )
-                        }
+                items(displayedRecordings, key = { it.id }) { item ->
+                    val isExpanded = expandedRecordingId == item.id
+                    val isThisPlaying = playback.activeRecordingId == item.id
+                    val itemDuration = if (isThisPlaying && playback.durationMs > 0L) {
+                        playback.durationMs
+                    } else {
+                        item.speechDurationMs.takeIf { it > 0L } ?: item.durationMs
                     }
-                    Row {
-                        IconButton(
-                            onClick = { onShareText(selectedRecording, segments) },
-                            enabled = segments.isNotEmpty()
-                        ) {
-                            Icon(Icons.Default.Share, contentDescription = "Share Text", tint = DriftColors.InkBlack)
-                        }
-                        IconButton(
-                            onClick = { onExportCsv(selectedRecording, segments) },
-                            enabled = segments.isNotEmpty()
-                        ) {
-                            Icon(Icons.Default.TableChart, contentDescription = "Export CSV", tint = DriftColors.InkBlack)
-                        }
-                    }
-                }
+                    val itemPosition = if (isThisPlaying) playback.positionMs else 0L
 
-                if (!selectedRecording.audioDeleted) {
-                    Spacer(Modifier.height(6.dp))
-                    MinimalWaveformScrubber(
-                        progress = if (playback.durationMs > 0) {
-                            (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f)
-                        } else 0f,
-                        seed = selectedRecording.id.hashCode(),
-                        onScrubFraction = { frac -> onSeek((frac * playback.durationMs).toLong()) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(36.dp)
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(
-                                onClick = { onSeek((playback.positionMs - 10_000L).coerceAtLeast(0L)) },
-                                modifier = Modifier.size(32.dp)
-                            ) {
-                                Icon(Icons.Default.SkipPrevious, contentDescription = "Back 10s", tint = DriftColors.InkBlack)
-                            }
-                            IconButton(
-                                onClick = onTogglePlay,
-                                modifier = Modifier.size(34.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (playback.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                    contentDescription = "Play/Pause",
-                                    tint = DriftColors.InkBlack
-                                )
-                            }
-                            IconButton(
-                                onClick = { onSeek(playback.positionMs + 10_000L) },
-                                modifier = Modifier.size(32.dp)
-                            ) {
-                                Icon(Icons.Default.SkipNext, contentDescription = "Forward 10s", tint = DriftColors.InkBlack)
-                            }
-                        }
-
-                        Text(
-                            text = "${formatMs(playback.positionMs)} / ${formatMs(playback.durationMs)}",
-                            color = DriftColors.InkBlack.copy(alpha = 0.6f),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 11.sp
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val isBusy = selectedRecording.transcriptionStatus == TranscriptionStatus.TRANSCRIBING
-                        Button(
-                            onClick = { onTranscribeRecording(selectedRecording) },
-                            enabled = !isBusy,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = DriftColors.InkBlack,
-                                contentColor = DriftColors.CanvasWhite
-                            ),
-                            shape = RoundedCornerShape(20.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(38.dp)
-                        ) {
-                            Text(
-                                text = when {
-                                    isBusy -> "TRANSCRIBING..."
-                                    segments.isNotEmpty() -> "RE-TRANSCRIBE"
-                                    else -> "TRANSCRIBE FILE"
-                                },
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 0.8.sp
-                            )
-                        }
-
-                        if (segments.isNotEmpty() && !isBusy) {
-                            OutlinedButton(
-                                onClick = { confirmAudioDelete = selectedRecording },
-                                border = BorderStroke(1.dp, DriftColors.Hairline),
-                                shape = RoundedCornerShape(20.dp),
-                                modifier = Modifier.height(38.dp)
-                            ) {
-                                Text(
-                                    text = "DELETE AUDIO",
-                                    color = DriftColors.InkBlack,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    Surface(
-                        color = DriftColors.IceWash,
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 6.dp)
-                    ) {
-                        Text(
-                            text = "Audio removed (${formatBytes(selectedRecording.audioBytesFreed)} freed) · Transcript preserved · Tap any speaker to rename",
-                            color = DriftColors.InkBlack,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                        )
-                    }
-                }
-
-                val activeIndex = segments.indexOfLast { it.timestampMs <= playback.positionMs }
-                val clockFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
-
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    itemsIndexed(segments, key = { _, seg -> seg.id }) { idx, seg ->
-                        val isHighlighted = !selectedRecording.audioDeleted &&
-                            idx == activeIndex &&
-                            playback.activeRecordingId == selectedRecording.id
-                        val wallMs = if (seg.wallClockMs > 0L) seg.wallClockMs else (selectedRecording.createdAtMs + seg.timestampMs)
-
-                        Column(
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        // Tap header to expand or collapse inline
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(
-                                    color = if (isHighlighted) DriftColors.IceWash else DriftColors.CanvasWhite,
-                                    shape = RoundedCornerShape(6.dp)
-                                )
-                                .clickable(enabled = !selectedRecording.audioDeleted) { onSeek(seg.timestampMs) }
-                                .padding(horizontal = 10.dp, vertical = 8.dp)
+                                .clickable { onToggleExpandRecording(item) }
+                                .padding(vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .background(
+                                        when (item.transcriptionStatus) {
+                                            TranscriptionStatus.VERIFIED -> DriftColors.AcousticBlue
+                                            TranscriptionStatus.TRANSCRIBING -> DriftColors.BlueInk
+                                            else -> DriftColors.Hairline
+                                        },
+                                        CircleShape
+                                    )
+                            )
+                            Spacer(Modifier.width(12.dp))
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = item.title,
+                                    color = DriftColors.InkBlack,
+                                    fontSize = 15.sp,
+                                    fontWeight = if (isExpanded) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                                 Row(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(top = 2.dp)
+                                ) {
+                                    if (!item.tagLabel.isNullOrBlank()) {
+                                        val tagColor = parseTagColor(item.tagColorHex)
+                                        Surface(
+                                            color = tagColor.copy(alpha = 0.14f),
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(6.dp)
+                                                        .background(tagColor, CircleShape)
+                                                )
+                                                Text(
+                                                    text = item.tagLabel,
+                                                    color = DriftColors.InkBlack,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = compactStatus(item),
+                                        color = DriftColors.InkBlack.copy(alpha = 0.5f),
+                                        fontSize = 11.sp
+                                    )
+                                    if (item.syncStatus == SyncStatus.SYNCED) {
+                                        Icon(
+                                            Icons.Default.CloudDone,
+                                            contentDescription = "Synced",
+                                            tint = DriftColors.BlueInk,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = formatMs(item.durationMs),
+                                color = DriftColors.InkBlack.copy(alpha = 0.55f),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Icon(
+                                imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = if (isExpanded) "Collapse" else "Expand",
+                                tint = DriftColors.InkBlack.copy(alpha = 0.55f),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
+                        // Expanded inline audio + transcript drawer
+                        AnimatedVisibility(visible = isExpanded) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 16.dp)
+                            ) {
+                                // Audio file block
+                                if (!item.audioDeleted) {
+                                    Surface(
+                                        color = DriftColors.IceWash.copy(alpha = 0.45f),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.padding(12.dp)) {
+                                            MinimalWaveformScrubber(
+                                                progress = if (itemDuration > 0L) {
+                                                    (itemPosition.toFloat() / itemDuration).coerceIn(0f, 1f)
+                                                } else 0f,
+                                                seed = item.id.hashCode(),
+                                                onScrubFraction = { frac ->
+                                                    onSeek(item, (frac * itemDuration).toLong())
+                                                },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(34.dp)
+                                            )
+                                            Spacer(Modifier.height(4.dp))
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    IconButton(
+                                                        onClick = { onSeek(item, (itemPosition - 10_000L).coerceAtLeast(0L)) },
+                                                        modifier = Modifier.size(30.dp)
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Default.SkipPrevious,
+                                                            contentDescription = "Back 10s",
+                                                            tint = DriftColors.InkBlack,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                    IconButton(
+                                                        onClick = { onTogglePlay(item) },
+                                                        modifier = Modifier.size(34.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = if (isThisPlaying && playback.isPlaying) {
+                                                                Icons.Default.Pause
+                                                            } else {
+                                                                Icons.Default.PlayArrow
+                                                            },
+                                                            contentDescription = "Play/Pause",
+                                                            tint = DriftColors.InkBlack,
+                                                            modifier = Modifier.size(22.dp)
+                                                        )
+                                                    }
+                                                    IconButton(
+                                                        onClick = { onSeek(item, itemPosition + 10_000L) },
+                                                        modifier = Modifier.size(30.dp)
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Default.SkipNext,
+                                                            contentDescription = "Forward 10s",
+                                                            tint = DriftColors.InkBlack,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                }
+
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "${formatMs(itemPosition)} / ${formatMs(itemDuration)}",
+                                                        color = DriftColors.InkBlack.copy(alpha = 0.65f),
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 11.sp
+                                                    )
+                                                    if (expandedSegments.isNotEmpty() &&
+                                                        item.transcriptionStatus != TranscriptionStatus.TRANSCRIBING
+                                                    ) {
+                                                        Text(
+                                                            text = "DROP AUDIO",
+                                                            color = DriftColors.BlueInk,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            letterSpacing = 0.5.sp,
+                                                            modifier = Modifier.clickable { confirmAudioDelete = item }
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(Modifier.height(10.dp))
+                                }
+
+                                // Compact action row: Transcribe + Edit / Share / CSV / Delete
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = seg.speakerLabel.uppercase(),
-                                        color = DriftColors.BlueInk,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.7.sp,
-                                        modifier = Modifier.clickable {
-                                            renameInput = seg.speakerLabel
-                                            renameTarget = selectedRecording.id to seg.speakerLabel
-                                        }
-                                    )
-                                    if (seg.isOverlapping) {
-                                        Surface(
-                                            color = DriftColors.IceWash,
-                                            shape = CircleShape
+                                    if (!item.audioDeleted) {
+                                        val busy = item.transcriptionStatus == TranscriptionStatus.TRANSCRIBING
+                                        Button(
+                                            onClick = { onTranscribeRecording(item) },
+                                            enabled = !busy,
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = DriftColors.InkBlack,
+                                                contentColor = DriftColors.CanvasWhite
+                                            ),
+                                            shape = RoundedCornerShape(20.dp),
+                                            modifier = Modifier.height(34.dp)
                                         ) {
                                             Text(
-                                                text = "OVERLAP · ISOLATED",
-                                                color = DriftColors.BlueInk,
-                                                fontSize = 9.sp,
+                                                text = when {
+                                                    busy -> "TRANSCRIBING..."
+                                                    expandedSegments.isNotEmpty() -> "RE-TRANSCRIBE"
+                                                    else -> "TRANSCRIBE"
+                                                },
+                                                fontSize = 11.sp,
                                                 fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                letterSpacing = 0.7.sp
                                             )
                                         }
                                     }
+
+                                    Spacer(Modifier.weight(1f))
+
+                                    IconButton(
+                                        onClick = {
+                                            editTitleInput = item.title
+                                            editTagInput = item.tagLabel.orEmpty()
+                                            editTagColorHex = item.tagColorHex ?: TagPalette.first().hex
+                                            editTarget = item
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.Edit,
+                                            contentDescription = "Edit title and tag",
+                                            tint = DriftColors.InkBlack,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+
+                                    if (expandedSegments.isNotEmpty()) {
+                                        IconButton(
+                                            onClick = { onShareText(item, expandedSegments) },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Share,
+                                                contentDescription = "Share text",
+                                                tint = DriftColors.InkBlack,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onExportCsv(item, expandedSegments) },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.TableChart,
+                                                contentDescription = "Export CSV",
+                                                tint = DriftColors.InkBlack,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+
+                                    IconButton(
+                                        onClick = { confirmFullDelete = item },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Default.DeleteOutline,
+                                            contentDescription = "Delete recording",
+                                            tint = DriftColors.InkBlack.copy(alpha = 0.5f),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                 }
-                                Text(
-                                    text = clockFmt.format(Date(wallMs)),
-                                    color = DriftColors.InkBlack.copy(alpha = 0.45f),
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 10.sp
-                                )
+
+                                // Transcript inline
+                                Spacer(Modifier.height(10.dp))
+                                if (expandedSegments.isEmpty()) {
+                                    Text(
+                                        text = if (item.transcriptionStatus == TranscriptionStatus.TRANSCRIBING) {
+                                            "Transcribing locally..."
+                                        } else {
+                                            "No transcript yet"
+                                        },
+                                        color = DriftColors.InkBlack.copy(alpha = 0.45f),
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(vertical = 6.dp)
+                                    )
+                                } else {
+                                    val activeIndex = expandedSegments.indexOfLast { it.timestampMs <= itemPosition }
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        expandedSegments.forEachIndexed { idx, seg ->
+                                            val highlighted = !item.audioDeleted && isThisPlaying && idx == activeIndex
+                                            val wallMs = if (seg.wallClockMs > 0L) {
+                                                seg.wallClockMs
+                                            } else {
+                                                item.createdAtMs + seg.timestampMs
+                                            }
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .background(
+                                                        color = if (highlighted) DriftColors.IceWash else DriftColors.CanvasWhite,
+                                                        shape = RoundedCornerShape(6.dp)
+                                                    )
+                                                    .clickable(enabled = !item.audioDeleted) {
+                                                        onSeek(item, seg.timestampMs)
+                                                    }
+                                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Row(
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Text(
+                                                            text = seg.speakerLabel.uppercase(),
+                                                            color = DriftColors.BlueInk,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            letterSpacing = 0.7.sp,
+                                                            modifier = Modifier.clickable {
+                                                                renameInput = seg.speakerLabel
+                                                                renameTarget = item.id to seg.speakerLabel
+                                                            }
+                                                        )
+                                                        if (seg.isOverlapping) {
+                                                            Text(
+                                                                text = "OVERLAP",
+                                                                color = DriftColors.AcousticBlue,
+                                                                fontSize = 9.sp,
+                                                                fontWeight = FontWeight.Bold
+                                                            )
+                                                        }
+                                                    }
+                                                    Text(
+                                                        text = clockFmt.format(Date(wallMs)),
+                                                        color = DriftColors.InkBlack.copy(alpha = 0.4f),
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 10.sp
+                                                    )
+                                                }
+                                                Spacer(Modifier.height(2.dp))
+                                                Text(
+                                                    text = seg.originalText,
+                                                    color = DriftColors.InkBlack,
+                                                    fontSize = 14.sp,
+                                                    lineHeight = 20.sp
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
-                            Spacer(Modifier.height(3.dp))
-                            Text(
-                                text = seg.originalText,
-                                color = DriftColors.InkBlack,
-                                fontSize = 14.sp,
-                                lineHeight = 20.sp
-                            )
                         }
+
+                        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp)
                     }
                 }
             }
@@ -555,21 +913,12 @@ fun LibraryScreen(
     }
 }
 
-private fun statusBadge(item: RecordingEntity): String = when (item.transcriptionStatus) {
-    TranscriptionStatus.PENDING_CHARGE -> "AUDIO SAVED · READY TO TRANSCRIBE"
-    TranscriptionStatus.TRANSCRIBING -> "DIARIZING & TRANSCRIBING..."
-    TranscriptionStatus.NEEDS_REVIEW -> "NEEDS REVIEW · AUDIO KEPT"
-    TranscriptionStatus.VERIFIED -> if (item.audioDeleted) {
-        "VERIFIED · TEXT ONLY (${formatBytes(item.audioBytesFreed)} FREED)"
-    } else {
-        "VERIFIED · AUDIO KEPT"
-    }
-    else -> "RECORDING"
-}
-
-private fun formatBytes(bytes: Long): String {
-    if (bytes < 1024L * 1024L) return "${(bytes / 1024L).coerceAtLeast(1L)} KB"
-    return "%.1f MB".format(bytes / (1024.0 * 1024.0))
+private fun compactStatus(item: RecordingEntity): String = when (item.transcriptionStatus) {
+    TranscriptionStatus.PENDING_CHARGE -> "Audio"
+    TranscriptionStatus.TRANSCRIBING -> "Transcribing..."
+    TranscriptionStatus.NEEDS_REVIEW -> "Review"
+    TranscriptionStatus.VERIFIED -> if (item.audioDeleted) "Text" else "Transcribed"
+    else -> "Recording"
 }
 
 @Composable

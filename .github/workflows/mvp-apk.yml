@@ -28,36 +28,35 @@ jobs:
       - name: Build debug APK
         run: ./gradlew assembleDebug
 
-      - name: Package MVP APK & checksum
+      - name: Package V4 MVP APK & checksum
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.3.0-mvp-debug.apk
-          (cd dist && sha256sum drift-v0.3.0-mvp-debug.apk > SHA256SUMS.txt)
+          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.4.0-mvp.apk
+          (cd dist && sha256sum drift-v0.4.0-mvp.apk > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
-      - name: Publish v0.3.0-mvp Pre-release
+      - name: Publish v0.4.0 (V4 MVP)
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v0.3.0-mvp
-          name: Drift v0.3.0-mvp (Parakeet TDT 0.6B v2 + Pyannote 3.0 + VoxLock + Per-File Transcribe)
+          tag_name: v0.4.0
+          name: Drift v0.4.0 (V4 Minimalist MVP)
           prerelease: true
           body: |
-            Installable debug APK for Android 10+ (`arm64-v8a`), English-only & local-first:
+            Minimalist **V4 MVP** for Android 10+ (`arm64-v8a`), English-only & local-first:
 
-            ### What's New & Fixed in v0.3.0-mvp
-            - **Top-Ranked Local English ASR — NVIDIA Parakeet TDT 0.6B v2 INT8:**
-              - Replaces Moonshine with NVIDIA's #1 open-source English transducer model (~6% WER, beats Whisper Large v3, full punctuation & capitalization, virtually immune to repetition hallucination loops).
-              - Runs sequentially after diarization & overlap isolation so models never stack in RAM.
-            - **Fixed Over-Splitting (2 speakers becoming 5):**
-              - Replaced greedy matching with **Pyannote Segmentation 3.0** (`ExcludeOverlap`) + **3D-Speaker ERes2Net EN** + global complete-linkage `FastClustering` (`threshold = 0.68f`).
-              - Added **Expected Speakers** selector (`AUTO`, `2`, `3`, `4`) in Settings so 1-on-1 conversations lock cleanly to 2 speakers.
-              - Upgraded Live Mode to an L2-normalized running-centroid speaker tracker.
-            - **Fixed Overlapping Speech Accuracy (VoxLock Target-Speaker Voice Isolation):**
-              - Extracts clean solo voice references per speaker and uses **VoxLock INT8** to physically isolate each speaker's voice during overlapping cross-talk before Parakeet transcribes each turn.
-            - **Manual Audio Retention & Per-File Transcription in Library:**
-              - Audio files are now **kept by default** until you manually tap **DELETE AUDIO** (keeps transcript) or delete the recording.
-              - Tap **TRANSCRIBE FILE** / **RE-TRANSCRIBE** (or the waveform icon) on any individual recording in **LIBRARY**.
-              - If not connected to power and/or Wi-Fi, Drift presents a checklist with **each individual setting** to allow before starting the task.
+            ### What's New in V4 (`v0.4.0`)
+            - **Minimalist Swiss UI Overhaul:**
+              - **Capture:** Clean timer, live Acoustic Horizon wave, and minimal `RECORD` / `PAUSE` / `SAVE` pills — zero redundant mic/mode banners.
+              - **Library:** Tap any capture to expand its inline audio player + speaker-labeled transcript; tap again to collapse and stop playback. Includes per-file **TRANSCRIBE / RE-TRANSCRIBE**, **DROP AUDIO** (manual cleanup), Share, and CSV export.
+              - **Settings:** All description paragraphs hidden behind compact **`?`** help bubbles with examples; Google Sheets fields tuck away cleanly when sync is off; version displayed in the footer (`Drift v0.4.0`).
+            - **Custom Titles & Color-Coded Tags:**
+              - Rename any recording/transcript in Library and assign custom color-coded tags (e.g., recurring contact names or projects) with 1-tap reuse, search support, CSV/Sheets export inclusion, and horizontal tag filter chips.
+            - **Optional Heavy Accuracy Model (>1 GB RAM):**
+              - Switch **Accuracy model** in Settings between **STD** (Parakeet TDT 0.6B v2 INT8, ~800 MB RAM) and **HEAVY** (Parakeet TDT 0.6B v2 **FP16**, ~1.22 GB download / ~1.6 GB RAM, zero quantization loss) with one-tap download and one-tap removal.
+            - **Speaker Diarization, Overlap Isolation & Controls:**
+              - Pyannote Segmentation 3.0 + 3D-Speaker ERes2Net EN global clustering + **Expected speakers (`AUTO/2/3/4`)** + **VoxLock INT8** overlapping voice isolation.
+              - Bluetooth / wired headphone action button Start/Pause toggle with **Ding / Dong** chimes.
+              - Individual power & Wi-Fi settings checklist whenever transcribing off-charger or off-Wi-Fi.
           files: |
-            dist/drift-v0.3.0-mvp-debug.apk
+            dist/drift-v0.4.0-mvp.apk
             dist/SHA256SUMS.txt

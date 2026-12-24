@@ -66,19 +66,74 @@ class ModelDownloader(context: Context) {
         )
     )
 
+    /**
+     * Optional Heavy FP16 tier (~1.22 GB disk, ~1.6 GB RAM): full-precision Parakeet TDT 0.6B v2
+     * weights with zero INT8 quantization loss for maximum transcription accuracy.
+     */
+    val heavyAsrAssets = listOf(
+        ModelAsset(
+            relativePath = "parakeet_fp16/encoder.fp16.onnx",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v3-heavy/encoder.fp16.onnx",
+            expectedSha256 = "bb1cc16e8223472b36bd637e2f77725d62b9895eaf609fec6cc91183e2753e38"
+        ),
+        ModelAsset(
+            relativePath = "parakeet_fp16/decoder.fp16.onnx",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v3-heavy/decoder.fp16.onnx",
+            expectedSha256 = "45b04b71eb29dddeeb560e13a515291615bc541f8f5e9e336004956c0ce1a538"
+        ),
+        ModelAsset(
+            relativePath = "parakeet_fp16/joiner.fp16.onnx",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v3-heavy/joiner.fp16.onnx",
+            expectedSha256 = "5d9d840eff9a3f3724ebce6d84c52038ee4664a08955c5a69d277f2d9733f9b1"
+        )
+    )
+
     fun areModelsReady(): Boolean = requiredAssets.all {
         val f = File(modelsDir, it.relativePath)
         f.exists() && f.length() > 0L
     }
 
+    fun isHeavyModelReady(): Boolean = heavyAsrAssets.all {
+        val f = File(modelsDir, it.relativePath)
+        f.exists() && f.length() > 0L
+    }
+
+    fun deleteHeavyModel(): Long {
+        val dir = File(modelsDir, "parakeet_fp16")
+        if (!dir.exists()) return 0L
+        val bytes = dir.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
+        runCatching { dir.deleteRecursively() }
+        return bytes
+    }
+
     suspend fun downloadMissingModels(
         onProgress: (completedFiles: Int, totalFiles: Int, fileProgress: Float, fileName: String) -> Unit
+    ) {
+        downloadAssetList(requiredAssets, onProgress)
+        // Reclaim storage from legacy v0.1 / v0.2 model directories on upgrade
+        listOf("models", "models_v2").forEach { legacy ->
+            val legacyDir = File(modelsDir.parentFile, legacy)
+            if (legacyDir.exists() && legacyDir.isDirectory) {
+                runCatching { legacyDir.deleteRecursively() }
+            }
+        }
+    }
+
+    suspend fun downloadHeavyModel(
+        onProgress: (completedFiles: Int, totalFiles: Int, fileProgress: Float, fileName: String) -> Unit
+    ) {
+        downloadAssetList(heavyAsrAssets, onProgress)
+    }
+
+    private suspend fun downloadAssetList(
+        assets: List<ModelAsset>,
+        onProgress: (completedFiles: Int, totalFiles: Int, fileProgress: Float, fileName: String) -> Unit
     ) = withContext(Dispatchers.IO) {
-        requiredAssets.forEachIndexed { index, asset ->
+        assets.forEachIndexed { index, asset ->
             val target = File(modelsDir, asset.relativePath)
             if (target.exists() && target.length() > 0L) {
                 withContext(Dispatchers.Main) {
-                    onProgress(index + 1, requiredAssets.size, 1f, target.name)
+                    onProgress(index + 1, assets.size, 1f, target.name)
                 }
                 return@forEachIndexed
             }
@@ -117,7 +172,7 @@ class ModelDownloader(context: Context) {
                                 lastUiUpdateMs = now
                                 val frac = (downloaded.toFloat() / totalBytes).coerceIn(0f, 1f)
                                 withContext(Dispatchers.Main) {
-                                    onProgress(index, requiredAssets.size, frac, target.name)
+                                    onProgress(index, assets.size, frac, target.name)
                                 }
                             }
                         }
@@ -133,21 +188,13 @@ class ModelDownloader(context: Context) {
                     "Failed to save ${asset.relativePath}"
                 }
                 withContext(Dispatchers.Main) {
-                    onProgress(index + 1, requiredAssets.size, 1f, target.name)
+                    onProgress(index + 1, assets.size, 1f, target.name)
                 }
             } catch (e: Exception) {
                 temp.delete()
                 throw e
             } finally {
                 conn.disconnect()
-            }
-        }
-
-        // Reclaim storage from legacy v0.1 / v0.2 model directories on upgrade
-        listOf("models", "models_v2").forEach { legacy ->
-            val legacyDir = File(modelsDir.parentFile, legacy)
-            if (legacyDir.exists() && legacyDir.isDirectory) {
-                runCatching { legacyDir.deleteRecursively() }
             }
         }
     }

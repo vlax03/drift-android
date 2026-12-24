@@ -1,9 +1,11 @@
 package com.drift.recorder.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -11,11 +13,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -24,11 +29,17 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.drift.recorder.BuildConfig
 import com.drift.recorder.data.DriftSettings
 
 @Composable
@@ -37,132 +48,190 @@ fun SettingsScreen(
     pendingChargeCount: Int,
     pendingSyncCount: Int,
     totalBytesFreed: Long,
+    heavyModelReady: Boolean,
+    isDownloadingHeavy: Boolean,
+    heavyProgress: Float,
+    heavyStatusText: String?,
     onUpdateSettings: ((DriftSettings) -> DriftSettings) -> Unit,
+    onDownloadHeavyModel: () -> Unit,
+    onRemoveHeavyModel: () -> Unit,
     onTranscribeNow: () -> Unit,
     onSyncNow: () -> Unit,
     onTestDingDong: () -> Unit
 ) {
+    var openHelpKey by remember { mutableStateOf<String?>(null) }
+
+    fun toggleHelp(key: String) {
+        openHelpKey = if (openHelpKey == key) null else key
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(DriftColors.CanvasWhite)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Text(
             text = "SETTINGS",
             color = DriftColors.InkBlack,
-            fontSize = 18.sp,
+            fontSize = 16.sp,
             fontWeight = FontWeight.Bold,
-            letterSpacing = 1.4.sp
+            letterSpacing = 1.6.sp,
+            modifier = Modifier.padding(bottom = 6.dp)
         )
 
-        Surface(
-            color = DriftColors.IceWash,
-            shape = RoundedCornerShape(10.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Text(
-                    text = "STORAGE & QUEUE SUMMARY",
-                    color = DriftColors.BlueInk,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = "Pending transcription: $pendingChargeCount · Pending cloud sync: $pendingSyncCount · Audio freed: ${formatFreed(totalBytesFreed)}",
-                    color = DriftColors.InkBlack,
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp
-                )
-            }
-        }
+        MinimalSectionLabel("TRANSCRIPTION")
 
-        SectionHeader("BATTERY & LOCAL TRANSCRIPTION")
-
-        SettingToggleRow(
-            title = "Transcribe only when plugged in",
-            subtitle = "Records with tiny 640 KB VAD all day, then automatically runs Pyannote 3.0 + Parakeet TDT 0.6B v2 when connected to power.",
+        HelpToggleRow(
+            helpKey = "charge_only",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Transcribe on power only",
+            helpText = "Records with minimal battery all day, then automatically transcribes in the background whenever your phone is plugged in. Example: record meetings all day, plug in at night, wake up to finished transcripts.",
             checked = settings.transcribeOnlyWhenCharging,
             onCheckedChange = { v -> onUpdateSettings { it.copy(transcribeOnlyWhenCharging = v) } }
         )
 
-        SettingToggleRow(
-            title = "Require Wi-Fi for background transcription",
-            subtitle = "Wait for Wi-Fi alongside power before kicking off background transcription & optional cloud sync.",
+        HelpToggleRow(
+            helpKey = "wifi_transcribe",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Require Wi-Fi for background jobs",
+            helpText = "Waits until Wi-Fi is connected alongside power before starting automatic background transcription and cloud sync.",
             checked = settings.transcribeOnlyOnWifi,
             onCheckedChange = { v -> onUpdateSettings { it.copy(transcribeOnlyOnWifi = v) } }
         )
 
-        SettingToggleRow(
-            title = "Auto-delete audio after validation",
-            subtitle = "OFF (default): Keeps audio files until you manually delete them in Library so you can listen or re-transcribe anytime.",
-            checked = settings.autoDeleteAudioAfterValidation,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(autoDeleteAudioAfterValidation = v) } }
-        )
-
-        SettingToggleRow(
-            title = "Trim silence while recording",
-            subtitle = "Skips dead air using Silero VAD with 480 ms pre-roll so all-day capture uses ~75% less storage.",
+        HelpToggleRow(
+            helpKey = "trim_silence",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Trim silence",
+            helpText = "Skips dead air while keeping a 0.5s pre-roll before speech starts. Example: a 20-minute recording with 30% silence uses ~25 MB instead of ~37 MB.",
             checked = settings.trimSilenceDuringCapture,
             onCheckedChange = { v -> onUpdateSettings { it.copy(trimSilenceDuringCapture = v) } }
         )
 
-        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp)
-        SectionHeader("SPEAKER DIARIZATION & OVERLAP ISOLATION")
-
-        SettingToggleRow(
-            title = "Identify speakers (Pyannote 3.0 + ERes2Net)",
-            subtitle = "Separates speakers globally across the conversation and excludes overlapped frames from voiceprints.",
-            checked = settings.speakerIdEnabled,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(speakerIdEnabled = v) } }
+        HelpToggleRow(
+            helpKey = "auto_delete",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Auto-delete audio after verify",
+            helpText = "OFF (default) keeps audio files until you manually tap Drop Audio in Library. Turn ON to automatically remove audio once a transcript passes validation.",
+            checked = settings.autoDeleteAudioAfterValidation,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(autoDeleteAudioAfterValidation = v) } }
         )
 
-        SettingToggleRow(
-            title = "Isolate overlapping speech (VoxLock)",
-            subtitle = "When people talk over each other, isolates each speaker's voice separately before transcription for much higher accuracy.",
-            checked = settings.isolateOverlappingSpeech,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(isolateOverlappingSpeech = v) } }
-        )
-
+        // Accuracy model tier selector (Standard INT8 vs Heavy FP16 >1 GB RAM)
         Column(modifier = Modifier.fillMaxWidth()) {
-            Text(
-                text = "Expected speakers in conversation",
-                color = DriftColors.InkBlack,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = "Choose 2 for 1-on-1 conversations, or AUTO to detect speaker count automatically.",
-                color = DriftColors.InkBlack.copy(alpha = 0.6f),
-                fontSize = 12.sp
-            )
-            Spacer(Modifier.height(8.dp))
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                listOf(-1 to "AUTO", 2 to "2", 3 to "3", 4 to "4").forEach { (value, label) ->
-                    val selected = settings.expectedSpeakers == value
-                    Surface(
-                        color = if (selected) DriftColors.InkBlack else DriftColors.IceWash,
-                        shape = CircleShape,
-                        modifier = Modifier.clickable {
-                            onUpdateSettings { it.copy(expectedSpeakers = value) }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "Accuracy model",
+                        color = DriftColors.InkBlack,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    HelpBubble(
+                        active = openHelpKey == "asr_tier",
+                        onClick = { toggleHelp("asr_tier") }
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(false to "STD", true to "HEAVY").forEach { (heavy, label) ->
+                        val selected = settings.useHeavyAsrModel == heavy
+                        Surface(
+                            color = if (selected) DriftColors.InkBlack else DriftColors.IceWash,
+                            shape = CircleShape,
+                            modifier = Modifier.clickable {
+                                onUpdateSettings { it.copy(useHeavyAsrModel = heavy) }
+                            }
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) DriftColors.CanvasWhite else DriftColors.BlueInk,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                            )
                         }
-                    ) {
+                    }
+                }
+            }
+            AnimatedVisibility(visible = openHelpKey == "asr_tier") {
+                HelpCallout(
+                    "STD uses Parakeet INT8 (~800 MB RAM). HEAVY uses full-precision Parakeet FP16 (~1.2 GB download, ~1.6 GB RAM) with zero quantization loss for higher accuracy on phones with extra RAM."
+                )
+            }
+
+            if (settings.useHeavyAsrModel && !heavyModelReady) {
+                Spacer(Modifier.height(4.dp))
+                if (isDownloadingHeavy) {
+                    Text(
+                        text = heavyStatusText ?: "Downloading heavy FP16 model...",
+                        color = DriftColors.BlueInk,
+                        fontSize = 11.sp
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    LinearProgressIndicator(
+                        progress = { heavyProgress },
+                        color = DriftColors.BlueInk,
+                        trackColor = DriftColors.IceWash,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    if (!heavyStatusText.isNullOrBlank()) {
                         Text(
-                            text = label,
-                            color = if (selected) DriftColors.CanvasWhite else DriftColors.BlueInk,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
+                            text = heavyStatusText,
+                            color = DriftColors.BlueInk,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(bottom = 4.dp)
                         )
                     }
+                    OutlinedButton(
+                        onClick = onDownloadHeavyModel,
+                        border = BorderStroke(1.dp, DriftColors.InkBlack),
+                        shape = RoundedCornerShape(24.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "DOWNLOAD HEAVY MODEL (~1.2 GB)",
+                            color = DriftColors.InkBlack,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.8.sp
+                        )
+                    }
+                }
+            } else if (heavyModelReady) {
+                OutlinedButton(
+                    onClick = onRemoveHeavyModel,
+                    border = BorderStroke(1.dp, DriftColors.Hairline),
+                    shape = RoundedCornerShape(24.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                ) {
+                    Text(
+                        text = "REMOVE HEAVY MODEL (FREE ~1.2 GB)",
+                        color = DriftColors.InkBlack.copy(alpha = 0.7f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 0.8.sp
+                    )
                 }
             }
         }
@@ -172,176 +241,321 @@ fun SettingsScreen(
                 onClick = onTranscribeNow,
                 border = BorderStroke(1.dp, DriftColors.InkBlack),
                 shape = RoundedCornerShape(24.dp),
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp)
             ) {
                 Text(
-                    text = "TRANSCRIBE $pendingChargeCount PENDING NOW",
+                    text = "TRANSCRIBE $pendingChargeCount PENDING",
                     color = DriftColors.InkBlack,
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 1.sp
                 )
             }
         }
 
-        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp)
-        SectionHeader("HEADPHONES & AUDIO CUES")
+        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
+        MinimalSectionLabel("SPEAKERS & AUDIO")
 
-        SettingToggleRow(
-            title = "Ding / Dong headset cues",
-            subtitle = "Single press on Bluetooth or wired headphone action button toggles Pause / Resume with Ding (start) and Dong (pause) chimes.",
+        HelpToggleRow(
+            helpKey = "speaker_id",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Identify speakers",
+            helpText = "Separates voices into Speaker 1, Speaker 2, etc. Tap any speaker name in Library to rename them (e.g. Speaker 1 -> Alex).",
+            checked = settings.speakerIdEnabled,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(speakerIdEnabled = v) } }
+        )
+
+        HelpToggleRow(
+            helpKey = "overlap_iso",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Isolate overlapping voices",
+            helpText = "When two people talk at the same time, isolates each speaker's voice separately before transcribing so cross-talk stays accurate.",
+            checked = settings.isolateOverlappingSpeech,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(isolateOverlappingSpeech = v) } }
+        )
+
+        // Expected speakers selector row with ? help bubble
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "Expected speakers",
+                        color = DriftColors.InkBlack,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    HelpBubble(
+                        active = openHelpKey == "expected_speakers",
+                        onClick = { toggleHelp("expected_speakers") }
+                    )
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(-1 to "AUTO", 2 to "2", 3 to "3", 4 to "4").forEach { (value, label) ->
+                        val selected = settings.expectedSpeakers == value
+                        Surface(
+                            color = if (selected) DriftColors.InkBlack else DriftColors.IceWash,
+                            shape = CircleShape,
+                            modifier = Modifier.clickable {
+                                onUpdateSettings { it.copy(expectedSpeakers = value) }
+                            }
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (selected) DriftColors.CanvasWhite else DriftColors.BlueInk,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
+            AnimatedVisibility(visible = openHelpKey == "expected_speakers") {
+                HelpCallout(
+                    "Set to 2 for a 1-on-1 conversation so two voices never split into extra speakers. Use AUTO when group size varies."
+                )
+            }
+        }
+
+        HelpToggleRow(
+            helpKey = "ding_dong",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Headphone Ding / Dong cues",
+            helpText = "One press on your Bluetooth or wired headset button pauses (Dong) or resumes (Ding) capture without touching your phone.",
             checked = settings.audioCuesEnabled,
             onCheckedChange = { v -> onUpdateSettings { it.copy(audioCuesEnabled = v) } }
         )
 
-        OutlinedButton(
-            onClick = onTestDingDong,
-            border = BorderStroke(1.dp, DriftColors.Hairline),
-            shape = RoundedCornerShape(24.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(
-                text = "TEST DING / DONG CHIMES",
-                color = DriftColors.InkBlack,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                letterSpacing = 0.8.sp
-            )
-        }
-
-        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp)
-        SectionHeader("GOOGLE WORKSPACE / SHEETS CLOUD SYNC")
-
-        SettingToggleRow(
-            title = "Enable Google Workspace / Sheets sync",
-            subtitle = "Uploads verified local transcripts as timestamped ledger rows to your Google Sheets Apps Script webhook (see docs/GOOGLE_SHEETS_SYNC.md).",
-            checked = settings.cloudSyncEnabled,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(cloudSyncEnabled = v) } }
-        )
-
-        SettingToggleRow(
-            title = "Require power (charging) to sync",
-            subtitle = if (settings.syncRequireCharging) {
-                "ON: Syncs only when plugged in + internet is connected."
-            } else {
-                "OFF: Uses battery reserve to sync as soon as internet is available."
-            },
-            checked = settings.syncRequireCharging,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(syncRequireCharging = v) } }
-        )
-
-        SettingToggleRow(
-            title = "Wi-Fi only (block cellular / SIM data)",
-            subtitle = if (settings.syncWifiOnly) {
-                "Wi-Fi ONLY: Never uses cellular / SIM data to send transcripts."
-            } else {
-                "Wi-Fi + CELLULAR: Allows SIM card mobile data when away from Wi-Fi."
-            },
-            checked = settings.syncWifiOnly,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(syncWifiOnly = v) } }
-        )
-
-        OutlinedTextField(
-            value = settings.cloudSyncWebhookUrl,
-            onValueChange = { url -> onUpdateSettings { it.copy(cloudSyncWebhookUrl = url) } },
-            label = { Text("Google Apps Script Webhook URL", fontSize = 12.sp) },
-            placeholder = { Text("https://script.google.com/macros/s/.../exec", fontSize = 12.sp) },
-            singleLine = true,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = DriftColors.InkBlack,
-                unfocusedBorderColor = DriftColors.Hairline
-            ),
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        OutlinedTextField(
-            value = settings.cloudSyncSecret,
-            onValueChange = { sec -> onUpdateSettings { it.copy(cloudSyncSecret = sec) } },
-            label = { Text("Optional Shared Secret", fontSize = 12.sp) },
-            singleLine = true,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = DriftColors.InkBlack,
-                unfocusedBorderColor = DriftColors.Hairline
-            ),
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        if (settings.cloudSyncEnabled && settings.cloudSyncWebhookUrl.isNotBlank()) {
+        if (settings.audioCuesEnabled) {
             OutlinedButton(
-                onClick = onSyncNow,
-                border = BorderStroke(1.dp, DriftColors.InkBlack),
+                onClick = onTestDingDong,
+                border = BorderStroke(1.dp, DriftColors.Hairline),
                 shape = RoundedCornerShape(24.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = if (pendingSyncCount > 0) "SYNC $pendingSyncCount VERIFIED NOW" else "TEST / SYNC NOW",
+                    text = "TEST DING / DONG",
                     color = DriftColors.InkBlack,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
                     letterSpacing = 1.sp
                 )
             }
         }
 
-        Spacer(Modifier.height(16.dp))
+        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
+        MinimalSectionLabel("CLOUD SYNC")
+
+        HelpToggleRow(
+            helpKey = "sheets_sync",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Google Sheets sync",
+            helpText = "Appends verified transcripts as dated ledger rows to your Google Sheet via a free Apps Script webhook (see docs/GOOGLE_SHEETS_SYNC.md).",
+            checked = settings.cloudSyncEnabled,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(cloudSyncEnabled = v) } }
+        )
+
+        AnimatedVisibility(visible = settings.cloudSyncEnabled) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                HelpToggleRow(
+                    helpKey = "sync_power",
+                    openHelpKey = openHelpKey,
+                    onToggleHelp = ::toggleHelp,
+                    title = "Require power to sync",
+                    helpText = "ON waits until plugged in before uploading. Turn OFF to allow syncing on battery reserve whenever internet is connected.",
+                    checked = settings.syncRequireCharging,
+                    onCheckedChange = { v -> onUpdateSettings { it.copy(syncRequireCharging = v) } }
+                )
+
+                HelpToggleRow(
+                    helpKey = "sync_wifi",
+                    openHelpKey = openHelpKey,
+                    onToggleHelp = ::toggleHelp,
+                    title = "Wi-Fi only",
+                    helpText = "ON blocks cellular/SIM data so transcripts only sync on Wi-Fi. Turn OFF to allow mobile data uploads.",
+                    checked = settings.syncWifiOnly,
+                    onCheckedChange = { v -> onUpdateSettings { it.copy(syncWifiOnly = v) } }
+                )
+
+                OutlinedTextField(
+                    value = settings.cloudSyncWebhookUrl,
+                    onValueChange = { url -> onUpdateSettings { it.copy(cloudSyncWebhookUrl = url) } },
+                    label = { Text("Webhook URL", fontSize = 12.sp) },
+                    placeholder = { Text("https://script.google.com/macros/s/.../exec", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = DriftColors.InkBlack,
+                        unfocusedBorderColor = DriftColors.Hairline
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = settings.cloudSyncSecret,
+                    onValueChange = { sec -> onUpdateSettings { it.copy(cloudSyncSecret = sec) } },
+                    label = { Text("Secret (optional)", fontSize = 12.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = DriftColors.InkBlack,
+                        unfocusedBorderColor = DriftColors.Hairline
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (settings.cloudSyncWebhookUrl.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = onSyncNow,
+                        border = BorderStroke(1.dp, DriftColors.InkBlack),
+                        shape = RoundedCornerShape(24.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = if (pendingSyncCount > 0) "SYNC $pendingSyncCount NOW" else "SYNC NOW",
+                            color = DriftColors.InkBlack,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 1.sp
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
+        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp)
+        Text(
+            text = "Drift v${BuildConfig.VERSION_NAME} · Pending: $pendingChargeCount · Freed: ${formatFreed(totalBytesFreed)}",
+            color = DriftColors.InkBlack.copy(alpha = 0.45f),
+            fontFamily = FontFamily.Monospace,
+            fontSize = 11.sp,
+            modifier = Modifier.padding(top = 6.dp, bottom = 12.dp)
+        )
     }
 }
 
 @Composable
-private fun SectionHeader(title: String) {
+private fun MinimalSectionLabel(title: String) {
     Text(
         text = title,
         color = DriftColors.BlueInk,
-        fontSize = 11.sp,
+        fontSize = 10.sp,
         fontWeight = FontWeight.Bold,
-        letterSpacing = 1.sp,
-        modifier = Modifier.padding(top = 4.dp)
+        letterSpacing = 1.2.sp,
+        modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)
     )
 }
 
 @Composable
-private fun SettingToggleRow(
+private fun HelpBubble(
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(19.dp)
+            .background(
+                color = if (active) DriftColors.BlueInk else DriftColors.IceWash,
+                shape = CircleShape
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = "?",
+            color = if (active) DriftColors.CanvasWhite else DriftColors.BlueInk,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}
+
+@Composable
+private fun HelpCallout(text: String) {
+    Surface(
+        color = DriftColors.IceWash.copy(alpha = 0.7f),
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 2.dp, bottom = 6.dp)
+    ) {
+        Text(
+            text = text,
+            color = DriftColors.InkBlack.copy(alpha = 0.8f),
+            fontSize = 12.sp,
+            lineHeight = 17.sp,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+        )
+    }
+}
+
+@Composable
+private fun HelpToggleRow(
+    helpKey: String,
+    openHelpKey: String?,
+    onToggleHelp: (String) -> Unit,
     title: String,
-    subtitle: String,
+    helpText: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(
+    val showHelp = openHelpKey == helpKey
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
             modifier = Modifier
-                .weight(1f)
-                .padding(end = 12.dp)
+                .fillMaxWidth()
+                .padding(vertical = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = title,
-                color = DriftColors.InkBlack,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = subtitle,
-                color = DriftColors.InkBlack.copy(alpha = 0.6f),
-                fontSize = 12.sp,
-                lineHeight = 16.sp
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp)
+            ) {
+                Text(
+                    text = title,
+                    color = DriftColors.InkBlack,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Spacer(Modifier.width(6.dp))
+                HelpBubble(
+                    active = showHelp,
+                    onClick = { onToggleHelp(helpKey) }
+                )
+            }
+            Switch(
+                checked = checked,
+                onCheckedChange = onCheckedChange,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = DriftColors.CanvasWhite,
+                    checkedTrackColor = DriftColors.InkBlack,
+                    uncheckedThumbColor = DriftColors.InkBlack,
+                    uncheckedTrackColor = DriftColors.IceWash
+                )
             )
         }
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = DriftColors.CanvasWhite,
-                checkedTrackColor = DriftColors.InkBlack,
-                uncheckedThumbColor = DriftColors.InkBlack,
-                uncheckedTrackColor = DriftColors.IceWash
-            )
-        )
+        AnimatedVisibility(visible = showHelp) {
+            HelpCallout(helpText)
+        }
     }
 }
 

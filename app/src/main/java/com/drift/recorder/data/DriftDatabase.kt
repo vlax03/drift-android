@@ -12,6 +12,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 object TranscriptionStatus {
@@ -42,7 +44,9 @@ data class RecordingEntity(
     val audioDeleted: Boolean = false,
     val audioBytesFreed: Long = 0L,
     val syncStatus: String = SyncStatus.NOT_SYNCED,
-    val syncedAtMs: Long? = null
+    val syncedAtMs: Long? = null,
+    val tagLabel: String? = null,
+    val tagColorHex: String? = null
 )
 
 @Entity(
@@ -76,6 +80,7 @@ interface DriftDao {
         SELECT DISTINCT r.* FROM recordings r
         LEFT JOIN segments s ON r.id = s.recordingId
         WHERE r.title LIKE '%' || :query || '%'
+           OR r.tagLabel LIKE '%' || :query || '%'
            OR s.originalText LIKE '%' || :query || '%'
            OR s.speakerLabel LIKE '%' || :query || '%'
         ORDER BY r.createdAtMs DESC
@@ -161,6 +166,12 @@ interface DriftDao {
     @Query("UPDATE recordings SET syncStatus = :syncStatus, syncedAtMs = :syncedAtMs WHERE id = :id")
     suspend fun updateSyncStatus(id: String, syncStatus: String, syncedAtMs: Long?)
 
+    @Query("UPDATE recordings SET title = :title WHERE id = :id")
+    suspend fun renameRecording(id: String, title: String)
+
+    @Query("UPDATE recordings SET tagLabel = :tagLabel, tagColorHex = :tagColorHex WHERE id = :id")
+    suspend fun updateTag(id: String, tagLabel: String?, tagColorHex: String?)
+
     @Insert
     suspend fun insertSegment(segment: SegmentEntity)
 
@@ -189,11 +200,18 @@ interface DriftDao {
     suspend fun deleteRecording(id: String)
 }
 
-@Database(entities = [RecordingEntity::class, SegmentEntity::class], version = 4, exportSchema = false)
+@Database(entities = [RecordingEntity::class, SegmentEntity::class], version = 5, exportSchema = false)
 abstract class DriftDatabase : RoomDatabase() {
     abstract fun dao(): DriftDao
 
     companion object {
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE recordings ADD COLUMN tagLabel TEXT")
+                db.execSQL("ALTER TABLE recordings ADD COLUMN tagColorHex TEXT")
+            }
+        }
+
         @Volatile private var instance: DriftDatabase? = null
 
         fun get(context: Context): DriftDatabase =
@@ -203,6 +221,7 @@ abstract class DriftDatabase : RoomDatabase() {
                     DriftDatabase::class.java,
                     "drift_local.db"
                 )
+                    .addMigrations(MIGRATION_4_5)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { instance = it }

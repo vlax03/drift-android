@@ -16,6 +16,8 @@ data class DriftSettings(
     val isolateOverlappingSpeech: Boolean = true,
     /** -1 = Auto-detect speaker count; 2/3/4 = hint exact speaker count to clustering. */
     val expectedSpeakers: Int = -1,
+    /** Optional heavier FP16 model (~1.25 GB disk, ~1.6 GB RAM) for maximum English accuracy. */
+    val useHeavyAsrModel: Boolean = false,
     val cloudSyncEnabled: Boolean = false,
     val cloudSyncWebhookUrl: String = "",
     val cloudSyncSecret: String = "",
@@ -44,6 +46,7 @@ class DriftSettingsStore(context: Context) {
         speakerIdEnabled = prefs.getBoolean(KEY_SPEAKER_ID, true),
         isolateOverlappingSpeech = prefs.getBoolean(KEY_ISOLATE_OVERLAP, true),
         expectedSpeakers = prefs.getInt(KEY_EXPECTED_SPEAKERS, -1),
+        useHeavyAsrModel = prefs.getBoolean(KEY_USE_HEAVY_ASR, false),
         cloudSyncEnabled = prefs.getBoolean(KEY_CLOUD_SYNC_ENABLED, false),
         cloudSyncWebhookUrl = prefs.getString(KEY_CLOUD_WEBHOOK_URL, "") ?: "",
         cloudSyncSecret = prefs.getString(KEY_CLOUD_SECRET, "") ?: "",
@@ -62,6 +65,7 @@ class DriftSettingsStore(context: Context) {
             .putBoolean(KEY_SPEAKER_ID, next.speakerIdEnabled)
             .putBoolean(KEY_ISOLATE_OVERLAP, next.isolateOverlappingSpeech)
             .putInt(KEY_EXPECTED_SPEAKERS, next.expectedSpeakers)
+            .putBoolean(KEY_USE_HEAVY_ASR, next.useHeavyAsrModel)
             .putBoolean(KEY_CLOUD_SYNC_ENABLED, next.cloudSyncEnabled)
             .putString(KEY_CLOUD_WEBHOOK_URL, next.cloudSyncWebhookUrl.trim())
             .putString(KEY_CLOUD_SECRET, next.cloudSyncSecret.trim())
@@ -80,6 +84,7 @@ class DriftSettingsStore(context: Context) {
         private const val KEY_SPEAKER_ID = "speaker_id_enabled"
         private const val KEY_ISOLATE_OVERLAP = "isolate_overlapping_speech"
         private const val KEY_EXPECTED_SPEAKERS = "expected_speakers"
+        private const val KEY_USE_HEAVY_ASR = "use_heavy_asr_model"
         private const val KEY_CLOUD_SYNC_ENABLED = "cloud_sync_enabled"
         private const val KEY_CLOUD_WEBHOOK_URL = "cloud_sync_webhook_url"
         private const val KEY_CLOUD_SECRET = "cloud_sync_secret"

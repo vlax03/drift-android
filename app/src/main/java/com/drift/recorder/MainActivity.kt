@@ -79,7 +79,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 
 private data class PendingTranscribePrompt(
-    val recordingId: String?, // null = all pending recordings
+    val recordingId: String?,
     val title: String,
     val conditions: DeviceConditions
 )
@@ -158,12 +158,17 @@ class MainActivity : ComponentActivity() {
         val uiScope = rememberCoroutineScope()
         var activeTab by remember { mutableIntStateOf(0) }
         var searchQuery by remember { mutableStateOf("") }
-        var selectedRecordingId by remember { mutableStateOf<String?>(null) }
+        var expandedRecordingId by remember { mutableStateOf<String?>(null) }
 
         var modelsReady by remember { mutableStateOf(modelDownloader.areModelsReady()) }
         var isDownloadingModels by remember { mutableStateOf(false) }
         var modelStatusText by remember { mutableStateOf<String?>(null) }
         var modelProgress by remember { mutableFloatStateOf(0f) }
+
+        var heavyModelReady by remember { mutableStateOf(modelDownloader.isHeavyModelReady()) }
+        var isDownloadingHeavy by remember { mutableStateOf(false) }
+        var heavyProgress by remember { mutableFloatStateOf(0f) }
+        var heavyStatusText by remember { mutableStateOf<String?>(null) }
 
         var availableUpdate by remember { mutableStateOf<ReleaseInfo?>(null) }
         var isUpdating by remember { mutableStateOf(false) }
@@ -187,18 +192,18 @@ class MainActivity : ComponentActivity() {
             else db.dao().searchRecordings(searchQuery)
         }.collectAsState(initial = emptyList())
 
-        val selectedRecording: RecordingEntity? = remember(recordings, selectedRecordingId) {
-            recordings.firstOrNull { it.id == selectedRecordingId }
+        val expandedRecording: RecordingEntity? = remember(recordings, expandedRecordingId) {
+            recordings.firstOrNull { it.id == expandedRecordingId }
         }
 
-        LaunchedEffect(selectedRecording?.id, selectedRecording?.audioDeleted) {
-            if (selectedRecording?.audioDeleted == true && playback.activeRecordingId == selectedRecording.id) {
+        LaunchedEffect(expandedRecording?.id, expandedRecording?.audioDeleted) {
+            if (expandedRecording?.audioDeleted == true && playback.activeRecordingId == expandedRecording.id) {
                 player.stop()
             }
         }
 
-        val segments by remember(selectedRecording?.id) {
-            selectedRecording?.let { db.dao().observeSegments(it.id) } ?: flowOf(emptyList())
+        val expandedSegments by remember(expandedRecording?.id) {
+            expandedRecording?.let { db.dao().observeSegments(it.id) } ?: flowOf(emptyList())
         }.collectAsState(initial = emptyList())
 
         fun applySettingsUpdate(transform: (DriftSettings) -> DriftSettings) {
@@ -210,15 +215,10 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        /**
-         * Starts transcription immediately if device is on power & Wi-Fi (or user already allowed
-         * battery/non-Wi-Fi operation); otherwise presents each individual blocking setting so the
-         * user explicitly enables what's needed before running.
-         */
         fun requestTranscription(recordingId: String?, title: String) {
             if (!modelDownloader.areModelsReady()) {
                 activeTab = 0
-                modelStatusText = "Download local Parakeet TDT 0.6B v2 + Diarization models first (~740 MB)."
+                modelStatusText = "Download offline models first (~740 MB)."
                 return
             }
             val cond = DeviceConditionChecker.check(this@MainActivity)
@@ -317,10 +317,9 @@ class MainActivity : ComponentActivity() {
                         isDownloadingModels = isDownloadingModels,
                         modelStatusText = modelStatusText,
                         modelProgress = modelProgress,
-                        pendingChargeCount = pendingChargeCount,
                         onDownloadModels = {
                             isDownloadingModels = true
-                            modelStatusText = "Starting model download..."
+                            modelStatusText = "Downloading..."
                             uiScope.launch {
                                 runCatching {
                                     modelDownloader.downloadMissingModels { done, total, frac, name ->
@@ -349,27 +348,29 @@ class MainActivity : ComponentActivity() {
 
                     1 -> LibraryScreen(
                         recordings = recordings,
-                        selectedRecording = selectedRecording,
-                        segments = segments,
+                        expandedRecordingId = expandedRecordingId,
+                        expandedSegments = expandedSegments,
                         playback = playback,
                         searchQuery = searchQuery,
                         onSearchChange = { searchQuery = it },
-                        onSelectRecording = { rec ->
-                            selectedRecordingId = rec.id
-                            if (!rec.audioDeleted && cryptoStore.hasAudioFile(rec.id)) {
-                                player.loadAndPlay(
-                                    rec.id,
-                                    rec.speechDurationMs.takeIf { it > 0 } ?: rec.durationMs,
-                                    startMs = 0L
-                                )
+                        onToggleExpandRecording = { rec ->
+                            if (expandedRecordingId == rec.id) {
+                                // Second tap collapses and stops playback
+                                expandedRecordingId = null
+                                if (playback.activeRecordingId == rec.id) {
+                                    player.stop()
+                                }
                             } else {
-                                player.stop()
+                                expandedRecordingId = rec.id
+                                if (playback.activeRecordingId != null && playback.activeRecordingId != rec.id) {
+                                    player.stop()
+                                }
                             }
                         },
                         onDeleteRecording = { rec ->
-                            if (selectedRecordingId == rec.id) {
+                            if (expandedRecordingId == rec.id) {
                                 player.stop()
-                                selectedRecordingId = null
+                                expandedRecordingId = null
                             }
                             lifecycleScope.launch {
                                 db.dao().deleteRecording(rec.id)
@@ -385,14 +386,42 @@ class MainActivity : ComponentActivity() {
                                 db.dao().markAudioDeletedManually(rec.id, freed)
                             }
                         },
-                        onTogglePlay = { player.togglePlayPause() },
-                        onSeek = { ms -> player.seekTo(ms) },
+                        onTogglePlay = { rec ->
+                            if (playback.activeRecordingId == rec.id) {
+                                player.togglePlayPause()
+                            } else if (!rec.audioDeleted && cryptoStore.hasAudioFile(rec.id)) {
+                                player.loadAndPlay(
+                                    rec.id,
+                                    rec.speechDurationMs.takeIf { it > 0L } ?: rec.durationMs,
+                                    startMs = 0L
+                                )
+                            }
+                        },
+                        onSeek = { rec, ms ->
+                            if (playback.activeRecordingId == rec.id) {
+                                player.seekTo(ms)
+                            } else if (!rec.audioDeleted && cryptoStore.hasAudioFile(rec.id)) {
+                                player.loadAndPlay(
+                                    rec.id,
+                                    rec.speechDurationMs.takeIf { it > 0L } ?: rec.durationMs,
+                                    startMs = ms
+                                )
+                            }
+                        },
                         onTranscribeRecording = { rec ->
                             requestTranscription(rec.id, rec.title)
                         },
                         onRenameSpeaker = { recId, oldLabel, newLabel ->
                             lifecycleScope.launch {
                                 db.dao().renameSpeaker(recId, oldLabel, newLabel)
+                            }
+                        },
+                        onUpdateTitleAndTag = { recId, title, tagLabel, tagColorHex ->
+                            lifecycleScope.launch {
+                                if (title.isNotBlank()) {
+                                    db.dao().renameRecording(recId, title)
+                                }
+                                db.dao().updateTag(recId, tagLabel, tagColorHex)
                             }
                         },
                         onShareText = { rec, segs ->
@@ -408,7 +437,33 @@ class MainActivity : ComponentActivity() {
                         pendingChargeCount = pendingChargeCount,
                         pendingSyncCount = pendingSyncCount,
                         totalBytesFreed = totalBytesFreed,
+                        heavyModelReady = heavyModelReady,
+                        isDownloadingHeavy = isDownloadingHeavy,
+                        heavyProgress = heavyProgress,
+                        heavyStatusText = heavyStatusText,
                         onUpdateSettings = ::applySettingsUpdate,
+                        onDownloadHeavyModel = {
+                            isDownloadingHeavy = true
+                            heavyStatusText = "Starting heavy model download..."
+                            uiScope.launch {
+                                runCatching {
+                                    modelDownloader.downloadHeavyModel { done, total, frac, name ->
+                                        heavyProgress = ((done + frac) / total.toFloat()).coerceIn(0f, 1f)
+                                        heavyStatusText = "Fetching $name ($done/$total)"
+                                    }
+                                    heavyModelReady = modelDownloader.isHeavyModelReady()
+                                    heavyStatusText = null
+                                }.onFailure { err ->
+                                    heavyStatusText = "Failed: ${err.message}"
+                                }
+                                isDownloadingHeavy = false
+                            }
+                        },
+                        onRemoveHeavyModel = {
+                            modelDownloader.deleteHeavyModel()
+                            heavyModelReady = false
+                            applySettingsUpdate { it.copy(useHeavyAsrModel = false) }
+                        },
                         onTranscribeNow = {
                             requestTranscription(null, "$pendingChargeCount pending recordings")
                         },
@@ -441,7 +496,7 @@ class MainActivity : ComponentActivity() {
                     onClick = { activeTab = 0 }
                 )
                 MinimalTabButton(
-                    label = if (pendingChargeCount > 0) "LIBRARY ($pendingChargeCount)" else "LIBRARY",
+                    label = "LIBRARY",
                     selected = activeTab == 1,
                     modifier = Modifier.weight(1f),
                     onClick = { activeTab = 1 }
@@ -485,22 +540,15 @@ class MainActivity : ComponentActivity() {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Target: ${prompt.title}\nStatus: ${if (cond.isCharging) "Plugged in" else "On battery"} · ${if (cond.isOnWifi) "Wi-Fi connected" else "Not on Wi-Fi"}",
+                        text = "${prompt.title}\n${if (cond.isCharging) "Plugged in" else "On battery"} · ${if (cond.isOnWifi) "Wi-Fi" else "No Wi-Fi"}",
                         color = DriftColors.BlueInk,
                         fontSize = 12.sp,
                         lineHeight = 17.sp
                     )
-                    Text(
-                        text = "Allow each setting below (or plug in & connect to Wi-Fi) to run this transcription now:",
-                        color = DriftColors.InkBlack.copy(alpha = 0.7f),
-                        fontSize = 12.sp,
-                        lineHeight = 16.sp
-                    )
 
                     if (!cond.isCharging) {
                         RequirementToggleRow(
-                            title = "Allow local transcription on battery",
-                            subtitle = "Turns off \"Transcribe only when plugged in\"",
+                            title = "Allow transcription on battery",
                             allowed = !settings.transcribeOnlyWhenCharging,
                             onAllowedChange = { allow ->
                                 onUpdateSettings { it.copy(transcribeOnlyWhenCharging = !allow) }
@@ -511,7 +559,6 @@ class MainActivity : ComponentActivity() {
                     if (!cond.isOnWifi) {
                         RequirementToggleRow(
                             title = "Allow transcription without Wi-Fi",
-                            subtitle = "Turns off \"Require Wi-Fi for background transcription\"",
                             allowed = !settings.transcribeOnlyOnWifi,
                             onAllowedChange = { allow ->
                                 onUpdateSettings { it.copy(transcribeOnlyOnWifi = !allow) }
@@ -521,8 +568,7 @@ class MainActivity : ComponentActivity() {
 
                     if (settings.cloudSyncEnabled && !cond.isCharging) {
                         RequirementToggleRow(
-                            title = "Allow Google Workspace sync on battery",
-                            subtitle = "Turns off \"Require power to sync\"",
+                            title = "Allow cloud sync on battery",
                             allowed = !settings.syncRequireCharging,
                             onAllowedChange = { allow ->
                                 onUpdateSettings { it.copy(syncRequireCharging = !allow) }
@@ -532,8 +578,7 @@ class MainActivity : ComponentActivity() {
 
                     if (settings.cloudSyncEnabled && !cond.isOnWifi) {
                         RequirementToggleRow(
-                            title = "Allow cellular / SIM data for sync",
-                            subtitle = "Turns off \"Wi-Fi only\" for Google Workspace sync",
+                            title = "Allow cellular / SIM sync",
                             allowed = !settings.syncWifiOnly,
                             onAllowedChange = { allow ->
                                 onUpdateSettings { it.copy(syncWifiOnly = !allow) }
@@ -548,7 +593,7 @@ class MainActivity : ComponentActivity() {
                     onClick = onConfirmStart
                 ) {
                     Text(
-                        text = if (readyToStart) "START TRANSCRIPTION" else "ALLOW REQUIRED SETTINGS",
+                        text = if (readyToStart) "START" else "ALLOW SETTINGS",
                         color = if (readyToStart) DriftColors.BlueInk else DriftColors.InkBlack.copy(alpha = 0.35f),
                         fontWeight = FontWeight.Bold
                     )
@@ -565,7 +610,6 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun RequirementToggleRow(
         title: String,
-        subtitle: String,
         allowed: Boolean,
         onAllowedChange: (Boolean) -> Unit
     ) {
@@ -574,23 +618,15 @@ class MainActivity : ComponentActivity() {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(
+            Text(
+                text = title,
+                color = DriftColors.InkBlack,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
                 modifier = Modifier
                     .weight(1f)
                     .padding(end = 8.dp)
-            ) {
-                Text(
-                    text = title,
-                    color = DriftColors.InkBlack,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = subtitle,
-                    color = DriftColors.InkBlack.copy(alpha = 0.6f),
-                    fontSize = 11.sp
-                )
-            }
+            )
             Switch(
                 checked = allowed,
                 onCheckedChange = onAllowedChange,

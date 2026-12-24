@@ -66,7 +66,6 @@ fun CaptureScreen(
     isDownloadingModels: Boolean,
     modelStatusText: String?,
     modelProgress: Float,
-    pendingChargeCount: Int,
     onDownloadModels: () -> Unit,
     onStartOrTogglePause: () -> Unit,
     onFinishSession: () -> Unit
@@ -83,114 +82,51 @@ fun CaptureScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(DriftColors.CanvasWhite)
-            .padding(horizontal = 24.dp, vertical = 18.dp),
+            .padding(horizontal = 28.dp, vertical = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Surface(
-                color = DriftColors.InkBlack,
-                shape = CircleShape
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .background(
-                                when {
-                                    state.isPausedByUser -> DriftColors.Hairline
-                                    state.isSpeechActive -> DriftColors.AcousticBlue
-                                    else -> DriftColors.CanvasWhite
-                                },
-                                CircleShape
-                            )
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = state.inputLabel,
-                        color = DriftColors.CanvasWhite,
-                        fontSize = 11.sp,
-                        letterSpacing = 1.2.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-            }
-
-            Surface(
-                color = DriftColors.IceWash,
-                shape = CircleShape
-            ) {
-                Text(
-                    text = if (state.isChargeOnlyMode) "CHARGE-ONLY AI" else "LIVE EN + SPEAKERS",
-                    color = DriftColors.BlueInk,
-                    fontSize = 10.sp,
-                    letterSpacing = 0.9.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                )
-            }
-        }
-
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(20.dp))
 
         Text(
             text = formatElapsed(state.elapsedMs),
             color = DriftColors.InkBlack,
-            fontSize = 46.sp,
+            fontSize = 52.sp,
             fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = (-1).sp
+            fontWeight = FontWeight.Light,
+            letterSpacing = (-1.5).sp
         )
 
-        if (state.hasActiveSession) {
+        if (state.hasActiveSession && (state.isPausedByUser || state.isPausedByFocus)) {
+            Spacer(Modifier.height(6.dp))
             Text(
-                text = when {
-                    state.isPausedByUser -> "PAUSED · PRESS HEADPHONE BUTTON TO RESUME"
-                    state.isPausedByFocus -> "PAUSED BY SYSTEM AUDIO FOCUS"
-                    else -> "SPEECH SAVED ${formatElapsed(state.speechSavedMs)} · HEADSET BUTTON ARMED"
-                },
+                text = "PAUSED",
                 color = DriftColors.BlueInk,
                 fontSize = 11.sp,
-                letterSpacing = 0.8.sp,
-                fontWeight = FontWeight.Medium
-            )
-        } else if (pendingChargeCount > 0) {
-            Text(
-                text = "$pendingChargeCount RECORDING${if (pendingChargeCount == 1) "" else "S"} WAITING FOR CHARGER",
-                color = DriftColors.BlueInk,
-                fontSize = 11.sp,
-                letterSpacing = 0.8.sp,
-                fontWeight = FontWeight.Medium
+                letterSpacing = 1.6.sp,
+                fontWeight = FontWeight.SemiBold
             )
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(24.dp))
 
         AcousticHorizonWave(
             amplitude = state.rmsAmplitude,
-            isActive = state.isRecording && !state.isPausedByUser,
+            isActive = state.isRecording && !state.isPausedByUser && !state.isPausedByFocus,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(155.dp)
+                .height(190.dp)
         )
 
         if (!modelsReady) {
+            Spacer(Modifier.height(12.dp))
             Surface(
                 color = DriftColors.IceWash,
                 shape = RoundedCornerShape(10.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 12.dp)
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Text(
-                        text = modelStatusText
-                            ?: "Download local Parakeet TDT 0.6B v2 + Pyannote Speaker ID + VoxLock overlap models once (~740 MB).",
+                        text = modelStatusText ?: "Download offline models once (~740 MB).",
                         color = DriftColors.InkBlack,
                         fontSize = 13.sp,
                         lineHeight = 18.sp
@@ -207,46 +143,23 @@ fun CaptureScreen(
                 }
             }
         } else if (!state.statusNote.isNullOrBlank()) {
+            Spacer(Modifier.height(8.dp))
             Text(
                 text = state.statusNote,
                 color = DriftColors.BlueInk,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(bottom = 8.dp)
+                fontSize = 12.sp
             )
         }
 
-        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp)
-
-        if (state.hasActiveSession && state.isChargeOnlyMode) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth(),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = if (state.isPausedByUser) "Recording Paused" else "All-Day Low-Power Capture Active",
-                        color = DriftColors.InkBlack,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "Only Silero VAD is active. Full English transcription, speaker labeling, validation, and safe audio cleanup run automatically when plugged in.",
-                        color = DriftColors.InkBlack.copy(alpha = 0.6f),
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp
-                    )
-                }
-            }
-        } else {
+        if (state.chunks.isNotEmpty()) {
+            Spacer(Modifier.height(16.dp))
+            HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp)
             LazyColumn(
                 state = listState,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(vertical = 14.dp),
+                    .padding(vertical = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 items(state.chunks) { chunk ->
@@ -254,21 +167,22 @@ fun CaptureScreen(
                         Text(
                             text = chunk.speakerLabel.uppercase(),
                             color = DriftColors.BlueInk,
-                            fontSize = 11.sp,
+                            fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.8.sp
+                            letterSpacing = 0.9.sp
                         )
                         Spacer(Modifier.height(2.dp))
                         Text(
                             text = chunk.originalText,
                             color = DriftColors.InkBlack,
-                            fontSize = 16.sp,
-                            lineHeight = 23.sp,
-                            fontWeight = FontWeight.Normal
+                            fontSize = 15.sp,
+                            lineHeight = 22.sp
                         )
                     }
                 }
             }
+        } else {
+            Spacer(Modifier.weight(1f))
         }
 
         if (!state.hasActiveSession) {
@@ -282,22 +196,22 @@ fun CaptureScreen(
                 shape = RoundedCornerShape(32.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(58.dp)
+                    .height(56.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(10.dp)
+                        .size(8.dp)
                         .background(color = DriftColors.AcousticBlue, shape = CircleShape)
                 )
                 Spacer(Modifier.width(10.dp))
                 Text(
                     text = when {
-                        isDownloadingModels -> "DOWNLOADING MODELS..."
-                        !modelsReady -> "DOWNLOAD ENGLISH MODELS"
-                        else -> "START CAPTURE"
+                        isDownloadingModels -> "DOWNLOADING..."
+                        !modelsReady -> "DOWNLOAD MODELS"
+                        else -> "RECORD"
                     },
                     fontSize = 13.sp,
-                    letterSpacing = 1.4.sp,
+                    letterSpacing = 1.6.sp,
                     fontWeight = FontWeight.SemiBold
                 )
             }
@@ -315,29 +229,29 @@ fun CaptureScreen(
                     shape = RoundedCornerShape(32.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(56.dp)
+                        .height(54.dp)
                 ) {
                     Text(
                         text = if (state.isPausedByUser) "RESUME" else "PAUSE",
                         fontSize = 13.sp,
-                        letterSpacing = 1.3.sp,
+                        letterSpacing = 1.4.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
 
                 OutlinedButton(
                     onClick = onFinishSession,
-                    border = BorderStroke(1.5.dp, DriftColors.InkBlack),
+                    border = BorderStroke(1.2.dp, DriftColors.InkBlack),
                     shape = RoundedCornerShape(32.dp),
                     modifier = Modifier
                         .weight(1f)
-                        .height(56.dp)
+                        .height(54.dp)
                 ) {
                     Text(
-                        text = "FINISH & SAVE",
+                        text = "SAVE",
                         color = DriftColors.InkBlack,
                         fontSize = 13.sp,
-                        letterSpacing = 1.2.sp,
+                        letterSpacing = 1.4.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
@@ -369,11 +283,11 @@ fun AcousticHorizonWave(
         val midY = size.height / 2f
         val center = Offset(size.width / 2f, midY)
 
-        val baseRadius = 24.dp.toPx()
+        val baseRadius = 26.dp.toPx()
         for (ring in 1..3) {
             drawCircle(
                 color = DriftColors.IceWash.copy(alpha = (0.75f / ring)),
-                radius = baseRadius + (ring * 22.dp.toPx() * (0.4f + smoothedAmp)),
+                radius = baseRadius + (ring * 24.dp.toPx() * (0.4f + smoothedAmp)),
                 center = center
             )
         }
