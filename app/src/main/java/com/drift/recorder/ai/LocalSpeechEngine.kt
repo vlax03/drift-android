@@ -86,18 +86,20 @@ class LocalSpeechEngine(private val modelsDir: File) {
         if (enableSpeakerId && speakerExtractor == null) {
             val speakerFile = File(modelsDir, "speaker_en.onnx")
             if (speakerFile.exists() && speakerFile.length() > 0L) {
-                val extractor = SpeakerEmbeddingExtractor(
-                    assetManager = null,
-                    config = SpeakerEmbeddingExtractorConfig(
-                        model = speakerFile.absolutePath,
-                        numThreads = 2,
-                        provider = "cpu"
+                runCatching {
+                    val extractor = SpeakerEmbeddingExtractor(
+                        assetManager = null,
+                        config = SpeakerEmbeddingExtractorConfig(
+                            model = speakerFile.absolutePath,
+                            numThreads = 2,
+                            provider = "cpu"
+                        )
                     )
-                )
-                speakerExtractor = extractor
-                speakerManager = SpeakerEmbeddingManager(dim = extractor.dim())
-                speakerCount = 0
-                lastSpeakerLabel = "Speaker 1"
+                    speakerExtractor = extractor
+                    speakerManager = SpeakerEmbeddingManager(dim = extractor.dim())
+                    speakerCount = 0
+                    lastSpeakerLabel = "Speaker 1"
+                }
             }
         }
     }

@@ -101,6 +101,7 @@ class CaptureService : Service() {
     private var focusRequest: AudioFocusRequest? = null
     private val pendingRouteReset = AtomicBoolean(false)
     private val sessionStopRequested = AtomicBoolean(false)
+    private val finishInProgress = AtomicBoolean(false)
     private var lastMediaButtonToggleMs = 0L
 
     private val _state = MutableStateFlow(CaptureState())
@@ -252,38 +253,43 @@ class CaptureService : Service() {
         _state.update { it.copy(headsetButtonArmed = active) }
     }
 
+    private fun promoteForeground(text: String, isPaused: Boolean) {
+        val notification = buildNotification(text = text, isPaused = isPaused)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        } else {
+            startForeground(101, notification)
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun startCapture() {
         if (_state.value.hasActiveSession) {
             if (_state.value.isPausedByUser) togglePauseResume()
             return
         }
+
+        // Always promote foreground immediately when invoked after startForegroundService()
+        // so Android 12-15 never raises ForegroundServiceDidNotStartInTimeException.
+        val currentSettings = settingsStore.current
+        val chargeOnly = currentSettings.transcribeOnlyWhenCharging
+        promoteForeground(
+            text = if (chargeOnly) "Recording · Transcribes when plugged in" else "Listening & transcribing locally...",
+            isPaused = false
+        )
+
         if (!hasSufficientStorage()) {
             _state.update { it.copy(statusNote = "Low storage (<150 MB free)") }
-            stopSelf()
+            cleanupAfterSessionEnd()
             return
         }
         if (!modelDownloader.areModelsReady()) {
             _state.update { it.copy(statusNote = "Download local English AI models first") }
-            stopSelf()
+            cleanupAfterSessionEnd()
             return
         }
 
-        val currentSettings = settingsStore.current
-        val chargeOnly = currentSettings.transcribeOnlyWhenCharging
-
-        // 1. Promote to Foreground Service FIRST (required for API 35+ audio focus)
-        val notification = buildNotification(
-            text = if (chargeOnly) "Recording · Transcribes when plugged in" else "Listening & transcribing locally...",
-            isPaused = false
-        )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
-            startForeground(101, notification)
-        }
-
-        // 2. Request Audio Focus & arm MediaSession for Bluetooth/wired headphone button
+        // Request Audio Focus & arm MediaSession for Bluetooth/wired headphone button
         requestAudioFocus()
         acquireWakeLock()
         updateMediaSessionPlaybackState(recording = true, active = true)
@@ -292,6 +298,7 @@ class CaptureService : Service() {
         val startTime = System.currentTimeMillis()
         pendingRouteReset.set(false)
         sessionStopRequested.set(false)
+        finishInProgress.set(false)
 
         val utteranceQueue = Channel<PendingUtterance>(
             capacity = 64,
@@ -419,13 +426,38 @@ class CaptureService : Service() {
                         }
                     }
                 }
+
+                // If capture exited autonomously (e.g. low storage) without finishSession(), clean up FGS
+                if (!finishInProgress.get()) {
+                    withContext(NonCancellable) {
+                        resetActiveUiState()
+                        if (settingsStore.current.audioCuesEnabled) {
+                            AudioCuePlayer.playDong()
+                        }
+                        cleanupAfterSessionEnd()
+                    }
+                }
             } catch (e: Exception) {
                 utteranceQueue.close()
                 withContext(NonCancellable) {
+                    resetActiveUiState()
                     _state.update { it.copy(statusNote = "Capture error: ${e.message ?: "unknown"}") }
                     cleanupAfterSessionEnd()
                 }
             }
+        }
+    }
+
+    private fun resetActiveUiState() {
+        _state.update {
+            it.copy(
+                hasActiveSession = false,
+                isRecording = false,
+                isPausedByUser = false,
+                isPausedByFocus = false,
+                rmsAmplitude = 0f,
+                isSpeechActive = false
+            )
         }
     }
 
@@ -472,7 +504,8 @@ class CaptureService : Service() {
 
     /**
      * Toggles Pause / Resume within the active session (invoked by headphone button OR UI button).
-     * Plays Dong on pause and Ding on resume.
+     * Audio cues (Dong on pause, Ding on resume) play synchronously inside the capture loop right
+     * after BT SCO release / before BT SCO acquisition so they never collide with the mic route.
      */
     fun togglePauseResume() {
         val current = _state.value
@@ -505,32 +538,14 @@ class CaptureService : Service() {
                 isPaused = nowPaused
             )
         )
-
-        if (settingsStore.current.audioCuesEnabled) {
-            serviceScope.launch {
-                if (nowPaused) {
-                    delay(120L) // Allow SCO release before playing Dong over earbuds
-                    AudioCuePlayer.playDong()
-                } else {
-                    AudioCuePlayer.playDing()
-                }
-            }
-        }
     }
 
-    /** Finishes and saves the active session cleanly. */
+    /** Finishes and saves the active session cleanly (idempotent). */
     fun finishSession() {
+        if (!finishInProgress.compareAndSet(false, true)) return
         val wasRecording = _state.value.isRecording
         sessionStopRequested.set(true)
-        _state.update {
-            it.copy(
-                hasActiveSession = false,
-                isRecording = false,
-                isPausedByUser = false,
-                rmsAmplitude = 0f,
-                isSpeechActive = false
-            )
-        }
+        resetActiveUiState()
         val playCue = wasRecording && settingsStore.current.audioCuesEnabled
         serviceScope.launch {
             recordJob?.join()
@@ -538,6 +553,7 @@ class CaptureService : Service() {
                 AudioCuePlayer.playDong()
             }
             cleanupAfterSessionEnd()
+            finishInProgress.set(false)
         }
     }
 
@@ -620,7 +636,7 @@ class CaptureService : Service() {
                     }
                 }
 
-                // Pause handling: release mic + Bluetooth SCO while paused so earbuds save power
+                // Pause handling: release mic + Bluetooth SCO FIRST, then play Dong cleanly
                 val paused = _state.value.isPausedByUser || _state.value.isPausedByFocus
                 if (paused) {
                     if (recorder != null) {
@@ -630,12 +646,17 @@ class CaptureService : Service() {
                         preRoll.clear()
                         hangoverFrames = 0
                         inSpeechBurst = false
+                        if (_state.value.isPausedByUser && settingsStore.current.audioCuesEnabled) {
+                            AudioCuePlayer.playDong()
+                        }
                     }
-                    delay(120L)
+                    delay(100L)
                     continue
                 } else if (recorder == null) {
-                    // Resumed from pause -> allow Ding cue to finish before taking SCO
-                    delay(220L)
+                    // Resumed from pause -> play Ding cleanly BEFORE acquiring BT SCO / mic
+                    if (settingsStore.current.audioCuesEnabled) {
+                        AudioCuePlayer.playDing()
+                    }
                     recorder = createAudioRecord(chunkSamples)
                     recorder.startRecording()
                 }

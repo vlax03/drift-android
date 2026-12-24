@@ -9,12 +9,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
 
@@ -25,11 +28,17 @@ data class PlaybackState(
     val durationMs: Long = 0L
 )
 
+/**
+ * Zero-plaintext seekable audio player streaming Tink StreamingAead directly into AudioTrack.
+ * All channel & AudioTrack lifecycle operations are serialized off the UI thread so concurrent
+ * stop(), seekTo(), or togglePlayPause() never touch a released track or closed channel.
+ */
 class EncryptedPcmPlayer(private val cryptoStore: CryptoAudioStore) {
 
     // 16,000 samples/sec * 2 bytes per 16-bit mono sample = 32 bytes per millisecond
     private val bytesPerMs = 32L
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val opMutex = Mutex()
 
     private var playJob: Job? = null
     private var channel: SeekableByteChannel? = null
@@ -39,67 +48,101 @@ class EncryptedPcmPlayer(private val cryptoStore: CryptoAudioStore) {
     val state: StateFlow<PlaybackState> = _state.asStateFlow()
 
     fun loadAndPlay(recordingId: String, durationMs: Long, startMs: Long = 0L) {
-        stop()
-        val ch = runCatching { cryptoStore.openSeekableDecryptedChannel(recordingId) }.getOrNull() ?: return
-        channel = ch
+        scope.launch {
+            opMutex.withLock {
+                stopLocked()
+                val ch = runCatching { cryptoStore.openSeekableDecryptedChannel(recordingId) }.getOrNull()
+                    ?: return@withLock
 
-        val minBuf = AudioTrack.getMinBufferSize(
-            16_000,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
+                val minBuf = AudioTrack.getMinBufferSize(
+                    16_000,
+                    AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                ).coerceAtLeast(4096)
 
-        val audioTrack = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setSampleRate(16_000)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .build()
-            )
-            .setBufferSizeInBytes(maxOf(minBuf * 2, 4096))
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+                val audioTrack = runCatching {
+                    AudioTrack.Builder()
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                        .setAudioFormat(
+                            AudioFormat.Builder()
+                                .setSampleRate(16_000)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .build()
+                        )
+                        .setBufferSizeInBytes(maxOf(minBuf * 2, 4096))
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .build()
+                }.getOrNull()
 
-        track = audioTrack
-        val totalMs = if (durationMs > 0) durationMs else (runCatching { ch.size() / bytesPerMs }.getOrDefault(0L))
-        _state.value = PlaybackState(recordingId, isPlaying = true, positionMs = startMs, durationMs = totalMs)
+                if (audioTrack == null || audioTrack.state != AudioTrack.STATE_INITIALIZED) {
+                    runCatching { audioTrack?.release() }
+                    runCatching { ch.close() }
+                    return@withLock
+                }
 
-        seekInternal(startMs)
-        startLoop()
+                channel = ch
+                track = audioTrack
+                val channelMs = runCatching { ch.size() / bytesPerMs }.getOrDefault(0L)
+                val totalMs = if (channelMs > 0L) channelMs else durationMs.coerceAtLeast(0L)
+                val clampedStart = startMs.coerceIn(0L, totalMs)
+                _state.value = PlaybackState(
+                    activeRecordingId = recordingId,
+                    isPlaying = true,
+                    positionMs = clampedStart,
+                    durationMs = totalMs
+                )
+
+                seekLocked(clampedStart)
+                startLoopLocked()
+            }
+        }
     }
 
     fun togglePlayPause() {
-        val current = _state.value
-        if (current.activeRecordingId == null) return
-        if (current.isPlaying) {
-            playJob?.cancel()
-            track?.pause()
-            _state.update { it.copy(isPlaying = false) }
-        } else {
-            _state.update { it.copy(isPlaying = true) }
-            startLoop()
+        scope.launch {
+            opMutex.withLock {
+                val current = _state.value
+                if (current.activeRecordingId == null || track == null || channel == null) return@withLock
+                if (current.isPlaying) {
+                    _state.update { it.copy(isPlaying = false) }
+                    playJob?.cancelAndJoin()
+                    playJob = null
+                    runCatching { track?.pause() }
+                } else {
+                    _state.update { it.copy(isPlaying = true) }
+                    startLoopLocked()
+                }
+            }
         }
     }
 
     fun seekTo(ms: Long) {
-        val clamped = ms.coerceIn(0L, _state.value.durationMs)
-        val wasPlaying = _state.value.isPlaying
-        playJob?.cancel()
-        track?.pause()
-        track?.flush()
-        seekInternal(clamped)
-        _state.update { it.copy(positionMs = clamped) }
-        if (wasPlaying) startLoop()
+        scope.launch {
+            opMutex.withLock {
+                if (track == null || channel == null) return@withLock
+                val clamped = ms.coerceIn(0L, _state.value.durationMs)
+                val wasPlaying = _state.value.isPlaying
+                _state.update { it.copy(isPlaying = false) }
+                playJob?.cancelAndJoin()
+                playJob = null
+                runCatching {
+                    track?.pause()
+                    track?.flush()
+                }
+                seekLocked(clamped)
+                _state.update { it.copy(positionMs = clamped, isPlaying = wasPlaying) }
+                if (wasPlaying) startLoopLocked()
+            }
+        }
     }
 
-    private fun seekInternal(ms: Long) {
+    private fun seekLocked(ms: Long) {
         // Align to 2-byte PCM sample boundary
         val byteOffset = (ms * bytesPerMs) and -2L
         runCatching {
@@ -108,12 +151,15 @@ class EncryptedPcmPlayer(private val cryptoStore: CryptoAudioStore) {
         }
     }
 
-    private fun startLoop() {
+    private fun startLoopLocked() {
         val activeChannel = channel ?: return
         val activeTrack = track ?: return
 
         playJob = scope.launch {
-            activeTrack.play()
+            runCatching { activeTrack.play() }.onFailure {
+                _state.update { it.copy(isPlaying = false) }
+                return@launch
+            }
             val buf = ByteBuffer.allocate(4096)
             val pcmBytes = ByteArray(4096)
 
@@ -128,16 +174,22 @@ class EncryptedPcmPlayer(private val cryptoStore: CryptoAudioStore) {
                 }
                 buf.flip()
                 buf.get(pcmBytes, 0, read)
-                activeTrack.write(pcmBytes, 0, read)
+                val written = runCatching {
+                    activeTrack.write(pcmBytes, 0, read, AudioTrack.WRITE_BLOCKING)
+                }.getOrDefault(-1)
+                if (written < 0) break
 
-                val posMs = runCatching { activeChannel.position() / bytesPerMs }.getOrDefault(_state.value.positionMs)
+                val posMs = runCatching { activeChannel.position() / bytesPerMs }
+                    .getOrDefault(_state.value.positionMs)
                 _state.update { it.copy(positionMs = posMs) }
             }
         }
     }
 
-    fun stop() {
-        playJob?.cancel()
+    private suspend fun stopLocked() {
+        _state.update { it.copy(isPlaying = false) }
+        playJob?.cancelAndJoin()
+        playJob = null
         track?.runCatching { stop(); release() }
         channel?.runCatching { close() }
         track = null
@@ -145,8 +197,16 @@ class EncryptedPcmPlayer(private val cryptoStore: CryptoAudioStore) {
         _state.value = PlaybackState()
     }
 
+    fun stop() {
+        scope.launch {
+            opMutex.withLock { stopLocked() }
+        }
+    }
+
     fun release() {
-        stop()
-        scope.cancel()
+        scope.launch {
+            opMutex.withLock { stopLocked() }
+            scope.cancel()
+        }
     }
 }

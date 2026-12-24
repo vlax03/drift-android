@@ -90,4 +90,15 @@ class DriftSmokeTest {
         assertTrue(csv.contains("\"Alex\""))
         assertTrue(csv.contains("\"He said \"\"ship it\"\" today.\""))
     }
+
+    @Test
+    fun cloudSyncRejectsInvalidUrlsAndAppsScriptAuthFailure() {
+        assertFalse(CloudSyncWorker.isValidWebhookUrl(""))
+        assertFalse(CloudSyncWorker.isValidWebhookUrl("http://insecure.example.com"))
+        assertTrue(CloudSyncWorker.isValidWebhookUrl("https://script.google.com/macros/s/abc/exec"))
+
+        assertTrue(CloudSyncWorker.isResponseAccepted("{\"ok\":true}"))
+        assertFalse(CloudSyncWorker.isResponseAccepted("{\"ok\":false,\"error\":\"unauthorized\"}"))
+        assertTrue(CloudSyncWorker.isResponseAccepted("OK"))
+    }
 }

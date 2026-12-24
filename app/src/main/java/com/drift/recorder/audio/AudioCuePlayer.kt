@@ -5,6 +5,8 @@ import android.media.AudioFormat
 import android.media.AudioTrack
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.math.PI
 import kotlin.math.cos
@@ -12,11 +14,13 @@ import kotlin.math.sin
 
 /**
  * Synthesizes crisp, gentle Ding (start/resume) and Dong (pause/stop) chimes in pure PCM.
- * Plays over connected Bluetooth headphones, wired headsets, or device speaker with zero assets.
+ * Uses MODE_STREAM and serialized Mutex playback for reliable delivery over Bluetooth A2DP/SCO,
+ * wired headsets, and device speakers across all Android 10-16 HALs.
  */
 object AudioCuePlayer {
 
     private const val SAMPLE_RATE = 16_000
+    private val playMutex = Mutex()
 
     /** Rising two-note chime (A5 -> D6) played when recording starts or resumes. */
     suspend fun playDing() = withContext(Dispatchers.IO) {
@@ -38,8 +42,13 @@ object AudioCuePlayer {
         playPcm(pcm)
     }
 
-    private suspend fun playPcm(samples: ShortArray) {
-        val byteLen = samples.size * 2
+    private suspend fun playPcm(samples: ShortArray) = playMutex.withLock {
+        val minBuf = AudioTrack.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        ).coerceAtLeast(4096)
+
         val track = runCatching {
             AudioTrack.Builder()
                 .setAudioAttributes(
@@ -55,16 +64,25 @@ object AudioCuePlayer {
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                         .build()
                 )
-                .setBufferSizeInBytes(maxOf(byteLen, 4096))
-                .setTransferMode(AudioTrack.MODE_STATIC)
+                .setBufferSizeInBytes(maxOf(minBuf, samples.size * 2))
+                .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
-        }.getOrNull() ?: return
+        }.getOrNull() ?: return@withLock
+
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track.release() }
+            return@withLock
+        }
 
         try {
-            track.write(samples, 0, samples.size)
             track.play()
-            val durationMs = (samples.size * 1000L) / SAMPLE_RATE
-            delay(durationMs + 40L)
+            val written = track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
+            if (written > 0) {
+                val durationMs = (written * 1000L) / SAMPLE_RATE
+                delay(durationMs + 60L)
+            }
+        } catch (_: Exception) {
+            // Audio cue failure must never crash recording or UI
         } finally {
             runCatching { track.stop() }
             runCatching { track.release() }

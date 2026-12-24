@@ -122,5 +122,11 @@ class ModelDownloader(context: Context) {
                 conn.disconnect()
             }
         }
+
+        // Remove legacy v0.1 models directory (~120 MB) if upgrading from an earlier build
+        val legacyDir = File(modelsDir.parentFile, "models")
+        if (legacyDir.exists() && legacyDir.isDirectory) {
+            runCatching { legacyDir.deleteRecursively() }
+        }
     }
 }

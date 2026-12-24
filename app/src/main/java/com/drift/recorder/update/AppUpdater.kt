@@ -101,7 +101,7 @@ class AppUpdater(private val context: Context) {
             }
 
             if (apkFile.exists()) apkFile.delete()
-            tempFile.renameTo(apkFile)
+            check(tempFile.renameTo(apkFile)) { "Failed to save update APK" }
             apkFile
         } catch (e: Exception) {
             tempFile.delete()

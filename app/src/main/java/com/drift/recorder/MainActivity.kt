@@ -66,6 +66,7 @@ import com.drift.recorder.ui.LibraryScreen
 import com.drift.recorder.ui.SettingsScreen
 import com.drift.recorder.update.AppUpdater
 import com.drift.recorder.update.ReleaseInfo
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
@@ -74,6 +75,8 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
 
     private var captureService: CaptureService? = null
+    private var isServiceBound = false
+    private var stateCollectJob: Job? = null
     private var pendingStartCapture = false
     private val serviceState = MutableStateFlow(CaptureState())
 
@@ -88,7 +91,9 @@ class MainActivity : ComponentActivity() {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val svc = (binder as CaptureService.LocalBinder).getService()
             captureService = svc
-            lifecycleScope.launch {
+            isServiceBound = true
+            stateCollectJob?.cancel()
+            stateCollectJob = lifecycleScope.launch {
                 svc.state.collect { serviceState.value = it }
             }
             if (pendingStartCapture) {
@@ -98,7 +103,10 @@ class MainActivity : ComponentActivity() {
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            stateCollectJob?.cancel()
+            stateCollectJob = null
             captureService = null
+            isServiceBound = false
         }
     }
 
@@ -126,7 +134,7 @@ class MainActivity : ComponentActivity() {
         appUpdater = AppUpdater(this)
 
         val serviceIntent = Intent(this, CaptureService::class.java)
-        bindService(serviceIntent, connection, Context.BIND_AUTO_CREATE)
+        isServiceBound = bindService(serviceIntent, connection, Context.BIND_AUTO_CREATE)
 
         setContent {
             DriftRootScreen()
@@ -167,6 +175,12 @@ class MainActivity : ComponentActivity() {
 
         val selectedRecording: RecordingEntity? = remember(recordings, selectedRecordingId) {
             recordings.firstOrNull { it.id == selectedRecordingId }
+        }
+
+        LaunchedEffect(selectedRecording?.id, selectedRecording?.audioDeleted) {
+            if (selectedRecording?.audioDeleted == true && playback.activeRecordingId == selectedRecording.id) {
+                player.stop()
+            }
         }
 
         val segments by remember(selectedRecording?.id) {
@@ -423,8 +437,12 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        stateCollectJob?.cancel()
         player.release()
-        runCatching { unbindService(connection) }
+        if (isServiceBound) {
+            isServiceBound = false
+            runCatching { unbindService(connection) }
+        }
         super.onDestroy()
     }
 }

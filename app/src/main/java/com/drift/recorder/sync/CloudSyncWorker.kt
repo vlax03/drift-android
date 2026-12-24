@@ -15,6 +15,8 @@ import com.drift.recorder.data.DriftSettingsStore
 import com.drift.recorder.data.RecordingEntity
 import com.drift.recorder.data.SegmentEntity
 import com.drift.recorder.data.SyncStatus
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -37,19 +39,19 @@ class CloudSyncWorker(
     params: WorkerParameters
 ) : CoroutineWorker(appContext, params) {
 
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result = syncMutex.withLock {
         val settings = DriftSettingsStore(applicationContext).current
-        if (!settings.cloudSyncEnabled || settings.cloudSyncWebhookUrl.isBlank()) {
-            return Result.success()
+        if (!settings.cloudSyncEnabled || !isValidWebhookUrl(settings.cloudSyncWebhookUrl)) {
+            return@withLock Result.success()
         }
 
         val dao = DriftDatabase.get(applicationContext).dao()
         val pending = dao.getPendingCloudSyncs()
-        if (pending.isEmpty()) return Result.success()
+        if (pending.isEmpty()) return@withLock Result.success()
 
         var anyFailed = false
         for (rec in pending) {
-            if (isStopped) return Result.retry()
+            if (isStopped) return@withLock Result.retry()
             val segments = dao.getSegmentsOnce(rec.id)
             val payload = buildSyncPayload(rec, segments, settings.cloudSyncSecret)
 
@@ -62,7 +64,7 @@ class CloudSyncWorker(
             }
         }
 
-        return if (anyFailed) Result.retry() else Result.success()
+        return@withLock if (anyFailed) Result.retry() else Result.success()
     }
 
     private fun postJson(endpointUrl: String, jsonBody: String): Boolean = runCatching {
@@ -80,10 +82,10 @@ class CloudSyncWorker(
             conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
             val code = conn.responseCode
             when (code) {
-                in 200..299 -> true
+                in 200..299 -> isResponseAccepted(readBodySafely(conn))
                 301, 302, 303, 307, 308 -> {
                     // Google Apps Script Web Apps return 302 after executing doPost(e);
-                    // follow redirect with GET to confirm response.
+                    // follow redirect with GET to inspect {"ok":true/false}.
                     val location = conn.getHeaderField("Location") ?: return@runCatching true
                     val follow = (URL(location).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
@@ -91,7 +93,7 @@ class CloudSyncWorker(
                         readTimeout = 20_000
                     }
                     try {
-                        follow.responseCode in 200..299
+                        follow.responseCode in 200..299 && isResponseAccepted(readBodySafely(follow))
                     } finally {
                         follow.disconnect()
                     }
@@ -103,9 +105,29 @@ class CloudSyncWorker(
         }
     }.getOrDefault(false)
 
+    private fun readBodySafely(conn: HttpURLConnection): String = runCatching {
+        conn.inputStream.bufferedReader().use { it.readText() }
+    }.getOrDefault("")
+
     companion object {
-        private const val WORK_AUTO_SYNC = "drift_cloud_sync_auto"
-        private const val WORK_NOW_SYNC = "drift_cloud_sync_now"
+        private const val WORK_SYNC = "drift_cloud_sync_queue"
+        private val syncMutex = Mutex()
+
+        fun isValidWebhookUrl(url: String): Boolean {
+            val trimmed = url.trim()
+            return trimmed.startsWith("https://") && trimmed.length > 12
+        }
+
+        /**
+         * Rejects Apps Script / webhook responses that explicitly return `{"ok": false}`
+         * (e.g., wrong shared secret) even when the HTTP status code is 200.
+         */
+        internal fun isResponseAccepted(body: String): Boolean {
+            val trimmed = body.trim()
+            if (trimmed.isEmpty() || !trimmed.startsWith("{")) return true
+            val rejected = Regex("\"ok\"\\s*:\\s*false", RegexOption.IGNORE_CASE)
+            return !rejected.containsMatchIn(trimmed)
+        }
 
         fun buildConstraints(settings: DriftSettings): Constraints =
             Constraints.Builder()
@@ -170,8 +192,8 @@ class CloudSyncWorker(
          */
         fun schedule(context: Context, settings: DriftSettings = DriftSettingsStore(context).current) {
             val wm = WorkManager.getInstance(context.applicationContext)
-            if (!settings.cloudSyncEnabled || settings.cloudSyncWebhookUrl.isBlank()) {
-                wm.cancelUniqueWork(WORK_AUTO_SYNC)
+            if (!settings.cloudSyncEnabled || !isValidWebhookUrl(settings.cloudSyncWebhookUrl)) {
+                wm.cancelUniqueWork(WORK_SYNC)
                 return
             }
 
@@ -181,7 +203,7 @@ class CloudSyncWorker(
                 .build()
 
             wm.enqueueUniqueWork(
-                WORK_AUTO_SYNC,
+                WORK_SYNC,
                 ExistingWorkPolicy.REPLACE,
                 request
             )
@@ -192,7 +214,7 @@ class CloudSyncWorker(
          * (ignores charging requirement since the user explicitly tapped "Sync Now").
          */
         fun syncNow(context: Context, settings: DriftSettings = DriftSettingsStore(context).current) {
-            if (!settings.cloudSyncEnabled || settings.cloudSyncWebhookUrl.isBlank()) return
+            if (!settings.cloudSyncEnabled || !isValidWebhookUrl(settings.cloudSyncWebhookUrl)) return
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(
                     if (settings.syncWifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED
@@ -204,8 +226,8 @@ class CloudSyncWorker(
                 .build()
 
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
-                WORK_NOW_SYNC,
-                ExistingWorkPolicy.KEEP,
+                WORK_SYNC,
+                ExistingWorkPolicy.REPLACE,
                 request
             )
         }

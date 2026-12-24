@@ -17,9 +17,12 @@ import androidx.work.WorkerParameters
 import com.drift.recorder.data.DriftDatabase
 import com.drift.recorder.data.DriftSettingsStore
 import com.drift.recorder.data.SegmentEntity
+import com.drift.recorder.data.SyncStatus
 import com.drift.recorder.data.TranscriptionStatus
 import com.drift.recorder.security.CryptoAudioStore
 import com.drift.recorder.sync.CloudSyncWorker
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
@@ -28,17 +31,17 @@ import java.util.concurrent.TimeUnit
  * Background worker triggered automatically whenever the phone is plugged in
  * (via WorkManager charging constraint) or manually via "Transcribe Now".
  *
- * Decrypts each pending recording in streaming 32ms chunks (zero plaintext on disk),
- * runs Silero VAD + Moonshine v2 Base EN + NeMo SpeakerNet, validates the saved SQLite
- * transcript with TranscriptValidator, and safely deletes the encrypted audio file to
- * reclaim device storage.
+ * Safety guarantees:
+ * - Single unique queue + process-wide Mutex prevents loading two Moonshine instances simultaneously.
+ * - If unplugged/stopped mid-file, aborts cleanly without validating/deleting partial audio and resets
+ *   status to PENDING_CHARGE for automatic retry on next charge.
  */
 class ChargingTranscriptionWorker(
     appContext: Context,
     params: WorkerParameters
 ) : CoroutineWorker(appContext, params) {
 
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result = workerMutex.withLock {
         val db = DriftDatabase.get(applicationContext)
         val dao = db.dao()
         val cryptoStore = CryptoAudioStore(applicationContext)
@@ -46,13 +49,14 @@ class ChargingTranscriptionWorker(
         val downloader = ModelDownloader(applicationContext)
 
         if (!downloader.areModelsReady()) {
-            return Result.retry()
+            return@withLock Result.retry()
         }
 
         val pending = dao.getPendingTranscriptions()
-        if (pending.isEmpty()) return Result.success()
+        if (pending.isEmpty()) return@withLock Result.success()
 
         val engine = LocalSpeechEngine(downloader.modelsDir)
+        var currentRecordingId: String? = null
         try {
             runCatching {
                 setForeground(buildForegroundInfo("Preparing local transcription (${pending.size} queued)..."))
@@ -61,7 +65,7 @@ class ChargingTranscriptionWorker(
             engine.initializeRecognition(enableSpeakerId = settings.speakerIdEnabled)
 
             pending.forEachIndexed { idx, rec ->
-                if (isStopped) return Result.retry()
+                if (isStopped) return@withLock Result.retry()
 
                 if (!cryptoStore.hasAudioFile(rec.id)) {
                     dao.updateTranscriptionResult(
@@ -69,11 +73,13 @@ class ChargingTranscriptionWorker(
                         status = TranscriptionStatus.NEEDS_REVIEW,
                         summary = "Audio file missing before transcription",
                         audioDeleted = true,
-                        audioBytesFreed = 0L
+                        audioBytesFreed = 0L,
+                        syncStatus = SyncStatus.NOT_SYNCED
                     )
                     return@forEachIndexed
                 }
 
+                currentRecordingId = rec.id
                 dao.updateStatus(rec.id, TranscriptionStatus.TRANSCRIBING)
                 runCatching {
                     setForeground(
@@ -83,7 +89,7 @@ class ChargingTranscriptionWorker(
 
                 engine.resetSessionState()
                 val timeline = cryptoStore.readTimelineIndex(rec.id)
-                val produced = transcribeEncryptedFile(
+                val (completedFully, produced) = transcribeEncryptedFile(
                     sessionId = rec.id,
                     createdAtMs = rec.createdAtMs,
                     timeline = timeline,
@@ -91,6 +97,13 @@ class ChargingTranscriptionWorker(
                     engine = engine,
                     enableSpeakerId = settings.speakerIdEnabled
                 )
+
+                // CRITICAL: Never validate or delete audio if worker stopped (e.g. unplugged) mid-file
+                if (!completedFully || isStopped) {
+                    dao.updateStatus(rec.id, TranscriptionStatus.PENDING_CHARGE)
+                    currentRecordingId = null
+                    return@withLock Result.retry()
+                }
 
                 // Replace any partial segments from an interrupted prior run
                 dao.deleteSegmentsForRecording(rec.id)
@@ -115,7 +128,7 @@ class ChargingTranscriptionWorker(
                         summary = validation.summary,
                         audioDeleted = freedBytes > 0L,
                         audioBytesFreed = freedBytes,
-                        syncStatus = com.drift.recorder.data.SyncStatus.PENDING_SYNC
+                        syncStatus = SyncStatus.PENDING_SYNC
                     )
                 } else {
                     // Validation failed -> preserve original encrypted audio for safety
@@ -125,18 +138,22 @@ class ChargingTranscriptionWorker(
                         summary = validation.summary,
                         audioDeleted = false,
                         audioBytesFreed = 0L,
-                        syncStatus = com.drift.recorder.data.SyncStatus.NOT_SYNCED
+                        syncStatus = SyncStatus.NOT_SYNCED
                     )
                 }
+                currentRecordingId = null
             }
 
             if (settings.cloudSyncEnabled && settings.cloudSyncWebhookUrl.isNotBlank()) {
                 CloudSyncWorker.schedule(applicationContext, settings)
             }
 
-            return Result.success()
+            return@withLock Result.success()
         } catch (_: Exception) {
-            return Result.retry()
+            currentRecordingId?.let { id ->
+                runCatching { dao.updateStatus(id, TranscriptionStatus.PENDING_CHARGE) }
+            }
+            return@withLock Result.retry()
         } finally {
             engine.release()
         }
@@ -149,7 +166,7 @@ class ChargingTranscriptionWorker(
         cryptoStore: CryptoAudioStore,
         engine: LocalSpeechEngine,
         enableSpeakerId: Boolean
-    ): List<SegmentEntity> {
+    ): Pair<Boolean, List<SegmentEntity>> {
         val chunkSamples = 512
         val byteBuf = ByteArray(chunkSamples * 2)
         val shortBuf = ShortArray(chunkSamples)
@@ -159,7 +176,8 @@ class ChargingTranscriptionWorker(
         var totalSamplesRead = 0L
 
         cryptoStore.openDecryptedInput(sessionId).use { input ->
-            while (!isStopped) {
+            while (true) {
+                if (isStopped) return false to emptyList()
                 val bytesRead = readFully(input, byteBuf)
                 if (bytesRead <= 0) break
                 val samplesRead = bytesRead / 2
@@ -181,6 +199,7 @@ class ChargingTranscriptionWorker(
 
                 val (_, utterances) = engine.acceptAudioForVad(slice, audioOffsetMs, wallClockMs)
                 for (u in utterances) {
+                    if (isStopped) return false to emptyList()
                     val chunk = engine.transcribeUtterance(u, enableSpeakerId) ?: continue
                     segments += SegmentEntity(
                         recordingId = sessionId,
@@ -193,9 +212,11 @@ class ChargingTranscriptionWorker(
             }
         }
 
+        if (isStopped) return false to emptyList()
         val finalOffsetMs = (totalSamplesRead * 1000L) / 16_000L
         val finalWallMs = resolveWallClock(finalOffsetMs, createdAtMs, timeline)
         for (u in engine.flushVad(finalOffsetMs, finalWallMs)) {
+            if (isStopped) return false to emptyList()
             val chunk = engine.transcribeUtterance(u, enableSpeakerId) ?: continue
             segments += SegmentEntity(
                 recordingId = sessionId,
@@ -206,7 +227,7 @@ class ChargingTranscriptionWorker(
             )
         }
 
-        return segments
+        return true to segments
     }
 
     private fun resolveWallClock(
@@ -251,8 +272,8 @@ class ChargingTranscriptionWorker(
     }
 
     companion object {
-        private const val WORK_CHARGING = "drift_charging_transcribe"
-        private const val WORK_IMMEDIATE = "drift_immediate_transcribe"
+        private const val WORK_QUEUE = "drift_transcribe_queue"
+        private val workerMutex = Mutex()
 
         /**
          * Automatically invokes transcription in the background whenever the phone is plugged in.
@@ -268,8 +289,8 @@ class ChargingTranscriptionWorker(
                 .build()
 
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
-                WORK_CHARGING,
-                ExistingWorkPolicy.REPLACE,
+                WORK_QUEUE,
+                ExistingWorkPolicy.KEEP,
                 request
             )
         }
@@ -278,8 +299,8 @@ class ChargingTranscriptionWorker(
         fun runNow(context: Context) {
             val request = OneTimeWorkRequestBuilder<ChargingTranscriptionWorker>().build()
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
-                WORK_IMMEDIATE,
-                ExistingWorkPolicy.KEEP,
+                WORK_QUEUE,
+                ExistingWorkPolicy.REPLACE,
                 request
             )
         }

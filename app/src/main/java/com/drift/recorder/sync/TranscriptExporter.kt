@@ -58,23 +58,31 @@ object TranscriptExporter {
             putExtra(Intent.EXTRA_SUBJECT, recording.title)
             putExtra(Intent.EXTRA_TEXT, body)
         }
-        context.startActivity(Intent.createChooser(intent, "Share transcript"))
+        runCatching {
+            context.startActivity(Intent.createChooser(intent, "Share transcript"))
+        }
     }
 
     fun shareCsvFile(context: Context, recording: RecordingEntity, segments: List<SegmentEntity>) {
-        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
-        val safeName = recording.title.replace(Regex("[^A-Za-z0-9._-]"), "_")
-        val file = File(exportDir, "$safeName.csv")
-        file.writeText(formatAsCsv(recording, segments))
+        runCatching {
+            val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val safeName = recording.title
+                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .trim('_')
+                .ifBlank { "drift_transcript" }
+            val file = File(exportDir, "$safeName.csv")
+            file.writeText(formatAsCsv(recording, segments))
 
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/csv"
-            putExtra(Intent.EXTRA_SUBJECT, "${recording.title} (Ledger CSV)")
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/csv"
+                putExtra(Intent.EXTRA_SUBJECT, "${recording.title} (Ledger CSV)")
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = android.content.ClipData.newRawUri(file.name, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(intent, "Export CSV for Google Sheets"))
         }
-        context.startActivity(Intent.createChooser(intent, "Export CSV for Google Sheets"))
     }
 
     private fun csvEscape(value: String): String {

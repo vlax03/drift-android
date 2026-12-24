@@ -92,7 +92,7 @@ interface DriftDao {
 
     @Query("""
         SELECT * FROM recordings
-        WHERE transcriptionStatus IN ('PENDING_CHARGE', 'NEEDS_REVIEW')
+        WHERE transcriptionStatus IN ('PENDING_CHARGE', 'TRANSCRIBING', 'NEEDS_REVIEW')
           AND audioDeleted = 0
         ORDER BY createdAtMs ASC
     """)
