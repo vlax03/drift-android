@@ -136,7 +136,7 @@ class SilenceTrimmer(
     companion object {
         const val DEFAULT_PRE_ROLL_FRAMES = 8       // 256 ms pre-roll at 32 ms/frame
         const val DEFAULT_HANGOVER_FRAMES = 3       // 96 ms tail after VAD closes
-        const val DEFAULT_SILENCE_RMS_FLOOR = 0.002f
+        const val DEFAULT_SILENCE_RMS_FLOOR = 0.0008f
         const val DEFAULT_SILENCE_OVERRIDE_FRAMES = 8 // 256 ms of dead air overrides sticky VAD
         const val DEFAULT_SPEECH_ENERGY_FALLBACK_RMS = 0.018f
     }

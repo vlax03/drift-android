@@ -3,9 +3,10 @@ package com.drift.recorder.audio
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
-import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.AudioTrack
+import android.media.MediaDataSource
+import android.media.MediaPlayer
+import android.os.Build
 import com.drift.recorder.security.CryptoAudioStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,6 +23,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
 
@@ -34,33 +39,32 @@ data class PlaybackState(
 )
 
 /**
- * Zero-plaintext seekable audio player streaming Tink StreamingAead directly into AudioTrack.
+ * Native Android MediaPlayer backed by Tink StreamingAead decryption:
  *
- * Key guarantees:
- * - Requests transient media AudioFocus and abandons it on pause/stop/EOF.
- * - Handles Tink StreamingAeadSeekableDecryptingChannel partial/0-byte reads properly (only <0 is EOF).
- * - Drains AudioTrack cleanly on EOF via stop() + playbackHeadPosition wait so short clips and
- *   recording tails are NEVER cut off prematurely by pause().
- * - Tracks live playhead position from AudioTrack.playbackHeadPosition (actual heard audio).
- * - Automatically retries briefly if a recording file is still flushing right after SAVE, and
- *   falls back to sequential decrypted streaming if seekable channel open fails.
+ * - Primary path: zero-disk-plaintext [MediaDataSource] wrapping [WavVirtualStream] so Android's
+ *   MediaPlayer/AudioFlinger handles resampling (16 kHz -> 48 kHz for Bluetooth A2DP & speakers),
+ *   volume, seeking, and completion natively with zero AudioTrack buffer cutoff bugs.
+ * - Fallback path (for unusual OEM HALs where MediaDataSource fails): decrypts into a private
+ *   cache file, binds MediaPlayer via FileDescriptor, and immediately unlinks the file while open.
+ * - Resets Bluetooth communication routing (`clearCommunicationDevice`, `MODE_NORMAL`) before
+ *   starting playback so audio routes cleanly to headphones or speakers right after recording.
  */
 class EncryptedPcmPlayer(
     context: Context,
     private val cryptoStore: CryptoAudioStore
 ) {
-    private val audioManager = context.applicationContext.getSystemService(AudioManager::class.java)
+    private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(AudioManager::class.java)
     private val sampleRate = 16_000
-    // 16,000 samples/sec * 2 bytes per 16-bit mono sample = 32 bytes per millisecond
     private val bytesPerMs = 32L
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val opMutex = Mutex()
 
-    private var playJob: Job? = null
-    private var channel: SeekableByteChannel? = null
-    private var track: AudioTrack? = null
+    private var mediaPlayer: MediaPlayer? = null
+    private var activeDataSource: MediaDataSource? = null
+    private var activeFallbackFis: FileInputStream? = null
+    private var progressJob: Job? = null
     private var focusRequest: AudioFocusRequest? = null
-    private var currentStartMs: Long = 0L
 
     private val _state = MutableStateFlow(PlaybackState())
     val state: StateFlow<PlaybackState> = _state.asStateFlow()
@@ -69,62 +73,123 @@ class EncryptedPcmPlayer(
         scope.launch {
             opMutex.withLock {
                 stopLocked()
+                resetAudioRouteForMediaPlayback()
 
-                // Retry once after a short delay in case CaptureService is literally finishing
-                // closing the final Tink GCM segment milliseconds after the user tapped SAVE.
-                var ch = openChannelOrNull(recordingId)
-                if (ch == null) {
-                    delay(200L)
-                    ch = openChannelOrNull(recordingId)
+                // Retry briefly if CaptureService is still flushing/closing the final GCM block after SAVE
+                var seekable: Pair<SeekableByteChannel, Long>? = null
+                for (attempt in 0 until 5) {
+                    seekable = tryOpenNonEmptySeekable(recordingId)
+                    if (seekable != null) break
+                    if (attempt < 4) delay(150L)
                 }
 
-                if (ch == null) {
-                    // Fallback: play sequentially via StreamingAead InputStream
-                    playSequentialFallbackLocked(recordingId, durationMs, startMs)
-                    return@withLock
+                // Attempt 1: Native MediaPlayer + zero-disk EncryptedWavDataSource
+                var preparedPlayer: MediaPlayer? = null
+                var actualDurationMs = durationMs.coerceAtLeast(0L)
+                var lastError: String? = null
+
+                if (seekable != null) {
+                    val (ch, pcmSize) = seekable
+                    actualDurationMs = (pcmSize / bytesPerMs).coerceAtLeast(1L)
+                    val virtualStream = WavVirtualStream(ch, pcmSize, sampleRate)
+                    val dataSource = object : MediaDataSource() {
+                        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int =
+                            virtualStream.readAt(position, buffer, offset, size)
+
+                        override fun getSize(): Long = virtualStream.totalSize
+
+                        override fun close() {
+                            virtualStream.close()
+                        }
+                    }
+
+                    val attempt1 = runCatching {
+                        buildMediaPlayer(recordingId).apply {
+                            setDataSource(dataSource)
+                            prepare()
+                        }
+                    }
+                    if (attempt1.isSuccess) {
+                        activeDataSource = dataSource
+                        preparedPlayer = attempt1.getOrNull()
+                    } else {
+                        lastError = attempt1.exceptionOrNull()?.message
+                        runCatching { dataSource.close() }
+                    }
                 }
 
-                val channelSize = runCatching { ch.size() }.getOrDefault(0L)
-                if (channelSize < 2L) {
-                    runCatching { ch.close() }
+                // Attempt 2: Fallback via unlinked private FileDescriptor WAV in cacheDir
+                if (preparedPlayer == null) {
+                    val fallback = runCatching { prepareUnlinkedFdFallback(recordingId) }
+                    if (fallback.isSuccess) {
+                        val (mp, fis, pcmBytes) = fallback.getOrThrow()
+                        if (pcmBytes < 2L) {
+                            runCatching { mp.release() }
+                            runCatching { fis.close() }
+                            _state.value = PlaybackState(
+                                activeRecordingId = recordingId,
+                                isPlaying = false,
+                                positionMs = 0L,
+                                durationMs = 0L,
+                                errorMessage = "No speech audio saved (silence trimmed)"
+                            )
+                            return@withLock
+                        }
+                        activeFallbackFis = fis
+                        preparedPlayer = mp
+                        actualDurationMs = (pcmBytes / bytesPerMs).coerceAtLeast(1L)
+                    } else {
+                        lastError = fallback.exceptionOrNull()?.message ?: lastError
+                    }
+                }
+
+                val mp = preparedPlayer
+                if (mp == null) {
+                    val msg = when {
+                        !cryptoStore.hasAudioFile(recordingId) -> "Audio file missing"
+                        lastError?.contains("empty", ignoreCase = true) == true -> "No speech audio saved (silence trimmed)"
+                        else -> "Unable to play audio${lastError?.let { ": $it" } ?: ""}"
+                    }
                     _state.value = PlaybackState(
                         activeRecordingId = recordingId,
                         isPlaying = false,
                         positionMs = 0L,
-                        durationMs = 0L,
-                        errorMessage = "No speech audio saved (silence trimmed)"
+                        durationMs = durationMs.coerceAtLeast(0L),
+                        errorMessage = msg
                     )
                     return@withLock
                 }
 
-                val audioTrack = createAudioTrack()
-                if (audioTrack == null) {
-                    runCatching { ch.close() }
+                val mpDuration = runCatching { mp.duration.toLong() }.getOrDefault(0L)
+                val finalDuration = if (mpDuration > 0L) mpDuration else actualDurationMs
+                val clampedStart = startMs.coerceIn(0L, (finalDuration - 1L).coerceAtLeast(0L))
+
+                mediaPlayer = mp
+                requestAudioFocus()
+                runCatching {
+                    mp.setVolume(1.0f, 1.0f)
+                    if (clampedStart > 0L) {
+                        mp.seekTo(clampedStart.toInt())
+                    }
+                    mp.start()
+                }.onFailure { err ->
+                    stopLocked()
                     _state.value = PlaybackState(
                         activeRecordingId = recordingId,
                         isPlaying = false,
-                        errorMessage = "Audio output unavailable"
+                        errorMessage = "Playback start failed: ${err.message ?: "error"}"
                     )
                     return@withLock
                 }
-
-                channel = ch
-                track = audioTrack
-                val channelMs = channelSize / bytesPerMs
-                val totalMs = if (channelMs > 0L) channelMs else durationMs.coerceAtLeast(0L)
-                val clampedStart = startMs.coerceIn(0L, totalMs)
-                currentStartMs = clampedStart
 
                 _state.value = PlaybackState(
                     activeRecordingId = recordingId,
                     isPlaying = true,
                     positionMs = clampedStart,
-                    durationMs = totalMs,
+                    durationMs = finalDuration,
                     errorMessage = null
                 )
-
-                seekLocked(clampedStart)
-                startSeekableLoopLocked(recordingId, totalMs)
+                startProgressLoopLocked(recordingId, finalDuration)
             }
         }
     }
@@ -134,36 +199,38 @@ class EncryptedPcmPlayer(
             opMutex.withLock {
                 val current = _state.value
                 val recId = current.activeRecordingId ?: return@withLock
+                val mp = mediaPlayer
+                if (mp == null) {
+                    scope.launch { loadAndPlay(recId, current.durationMs, current.positionMs) }
+                    return@withLock
+                }
+
                 if (current.isPlaying) {
-                    _state.update { it.copy(isPlaying = false) }
-                    playJob?.cancelAndJoin()
-                    playJob = null
-                    runCatching {
-                        track?.pause()
-                        track?.flush()
-                    }
-                    // Align channel to the actual heard position so resume picks up smoothly
-                    val resumeMs = _state.value.positionMs.coerceIn(0L, current.durationMs)
-                    currentStartMs = resumeMs
-                    seekLocked(resumeMs)
+                    runCatching { mp.pause() }
+                    progressJob?.cancelAndJoin()
+                    progressJob = null
+                    val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(current.positionMs)
                     abandonAudioFocus()
+                    _state.update { it.copy(isPlaying = false, positionMs = pos) }
                 } else {
-                    if (channel == null || track == null) {
-                        // Re-open cleanly if prior playback used sequential fallback or released track
-                        val resumeAt = current.positionMs.takeIf { it < current.durationMs } ?: 0L
-                        scope.launch { loadAndPlay(recId, current.durationMs, resumeAt) }
-                        return@withLock
-                    }
+                    resetAudioRouteForMediaPlayback()
+                    requestAudioFocus()
                     val resumeAt = if (current.positionMs >= current.durationMs && current.durationMs > 0L) {
                         0L
                     } else {
                         current.positionMs.coerceIn(0L, current.durationMs)
                     }
-                    currentStartMs = resumeAt
-                    seekLocked(resumeAt)
-                    runCatching { track?.flush() }
+                    val ok = runCatching {
+                        if (resumeAt == 0L) mp.seekTo(0)
+                        mp.setVolume(1.0f, 1.0f)
+                        mp.start()
+                    }.isSuccess
+                    if (!ok) {
+                        scope.launch { loadAndPlay(recId, current.durationMs, resumeAt) }
+                        return@withLock
+                    }
                     _state.update { it.copy(isPlaying = true, positionMs = resumeAt, errorMessage = null) }
-                    startSeekableLoopLocked(recId, current.durationMs)
+                    startProgressLoopLocked(recId, current.durationMs)
                 }
             }
         }
@@ -174,336 +241,135 @@ class EncryptedPcmPlayer(
             opMutex.withLock {
                 val current = _state.value
                 val recId = current.activeRecordingId ?: return@withLock
-                if (track == null || channel == null) {
+                val mp = mediaPlayer
+                if (mp == null) {
                     scope.launch { loadAndPlay(recId, current.durationMs, ms) }
                     return@withLock
                 }
                 val clamped = ms.coerceIn(0L, current.durationMs)
-                val wasPlaying = current.isPlaying
-                _state.update { it.copy(isPlaying = false) }
-                playJob?.cancelAndJoin()
-                playJob = null
-                runCatching {
-                    track?.pause()
-                    track?.flush()
-                }
-                currentStartMs = clamped
-                seekLocked(clamped)
-                _state.update { it.copy(positionMs = clamped, isPlaying = wasPlaying, errorMessage = null) }
-                if (wasPlaying) {
-                    startSeekableLoopLocked(recId, current.durationMs)
-                } else {
-                    abandonAudioFocus()
-                }
+                runCatching { mp.seekTo(clamped.toInt()) }
+                _state.update { it.copy(positionMs = clamped, errorMessage = null) }
             }
         }
     }
 
-    private fun openChannelOrNull(recordingId: String): SeekableByteChannel? =
-        runCatching { cryptoStore.openSeekableDecryptedChannel(recordingId) }.getOrNull()
-
-    private fun createAudioTrack(): AudioTrack? {
-        val minBuf = AudioTrack.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).coerceAtLeast(4096)
-
-        val audioTrack = runCatching {
-            AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setSampleRate(sampleRate)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .build()
-                )
-                .setBufferSizeInBytes(maxOf(minBuf, 4096))
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
-        }.getOrNull() ?: return null
-
-        if (audioTrack.state != AudioTrack.STATE_INITIALIZED) {
-            runCatching { audioTrack.release() }
+    private fun tryOpenNonEmptySeekable(recordingId: String): Pair<SeekableByteChannel, Long>? {
+        val ch = runCatching { cryptoStore.openSeekableDecryptedChannel(recordingId) }.getOrNull()
+            ?: return null
+        val size = runCatching { ch.size() }.getOrDefault(0L)
+        if (size < 2L) {
+            runCatching { ch.close() }
             return null
         }
-        runCatching { audioTrack.setVolume(AudioTrack.getMaxVolume()) }
-        return audioTrack
+        return ch to size
     }
 
-    private fun seekLocked(ms: Long) {
-        val ch = channel ?: return
-        // Align to 2-byte PCM sample boundary
-        val byteOffset = (ms * bytesPerMs) and -2L
-        runCatching {
-            val size = ch.size() and -2L
-            ch.position(byteOffset.coerceAtMost(size))
-        }
-    }
-
-    private fun startSeekableLoopLocked(recordingId: String, totalMs: Long) {
-        val activeChannel = channel ?: return
-        val activeTrack = track ?: return
-        val startMsSnapshot = currentStartMs
-
-        requestAudioFocus()
-        playJob = scope.launch {
-            runCatching {
-                activeTrack.flush()
-                activeTrack.play()
-            }.onFailure {
-                abandonAudioFocus()
-                _state.update { it.copy(isPlaying = false, errorMessage = "Could not start playback") }
-                return@launch
-            }
-
-            val headStart = runCatching { activeTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L)
-            var framesWritten = 0L
-            val readBuf = ByteBuffer.allocate(4096)
-            val pcmBytes = ByteArray(4098)
-            var carryByte: Byte? = null
-            var reachedEof = false
-
-            try {
-                while (isActive && _state.value.isPlaying) {
-                    val read = readChannelWithZeroRetry(activeChannel, readBuf)
-                    if (read < 0) {
-                        reachedEof = true
-                        break
-                    }
-                    if (read == 0) {
-                        // Channel returned 0 repeatedly without EOF; stop safely
-                        reachedEof = true
-                        break
-                    }
-
-                    readBuf.flip()
-                    var outLen = 0
-                    if (carryByte != null) {
-                        pcmBytes[0] = carryByte
-                        carryByte = null
-                        outLen = 1
-                    }
-                    readBuf.get(pcmBytes, outLen, read)
-                    val totalAvail = outLen + read
-                    val evenBytes = totalAvail and -2
-                    if (totalAvail > evenBytes) {
-                        carryByte = pcmBytes[evenBytes]
-                    }
-                    if (evenBytes <= 0) continue
-
-                    val written = runCatching {
-                        activeTrack.write(pcmBytes, 0, evenBytes, AudioTrack.WRITE_BLOCKING)
-                    }.getOrDefault(-1)
-                    if (written < 0) {
-                        _state.update { it.copy(isPlaying = false, errorMessage = "Audio write error") }
-                        break
-                    }
-                    framesWritten += (written / 2)
-
-                    val heardFrames = currentHeardFrames(activeTrack, headStart)
-                    val heardMs = (startMsSnapshot + (heardFrames * 1000L) / sampleRate)
-                        .coerceIn(0L, totalMs.coerceAtLeast(1L))
-                    _state.update { it.copy(positionMs = heardMs) }
-                }
-
-                if (reachedEof && isActive && _state.value.isPlaying) {
-                    // CRITICAL: Call stop() (NOT pause()!) so Android drains all buffered PCM to the speaker!
-                    drainAudioTrackCleanly(
-                        activeTrack = activeTrack,
-                        headStart = headStart,
-                        totalFramesWritten = framesWritten,
-                        startMs = startMsSnapshot,
-                        totalMs = totalMs
-                    )
-                    if (isActive && _state.value.activeRecordingId == recordingId) {
-                        currentStartMs = 0L
-                        runCatching { activeChannel.position(0L) }
-                        runCatching { activeTrack.flush() }
+    private fun buildMediaPlayer(recordingId: String): MediaPlayer = MediaPlayer().apply {
+        setAudioAttributes(
+            AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+        )
+        setOnCompletionListener {
+            scope.launch {
+                opMutex.withLock {
+                    if (_state.value.activeRecordingId == recordingId) {
+                        progressJob?.cancel()
+                        progressJob = null
+                        runCatching { mediaPlayer?.seekTo(0) }
+                        abandonAudioFocus()
                         _state.update { it.copy(isPlaying = false, positionMs = 0L) }
                     }
                 }
-            } catch (e: Exception) {
-                if (isActive) {
-                    _state.update { it.copy(isPlaying = false, errorMessage = "Playback failed: ${e.message ?: "error"}") }
-                }
-            } finally {
-                if (!_state.value.isPlaying) {
-                    abandonAudioFocus()
-                }
             }
         }
-    }
-
-    /**
-     * Fallback sequential decrypted playback via StreamingAead.newDecryptingStream() in case
-     * random-access seekable decryption cannot open the file.
-     */
-    private suspend fun playSequentialFallbackLocked(
-        recordingId: String,
-        durationMs: Long,
-        startMs: Long
-    ) {
-        val stream = runCatching { cryptoStore.openDecryptedInput(recordingId) }.getOrNull()
-        if (stream == null) {
-            _state.value = PlaybackState(
-                activeRecordingId = recordingId,
-                isPlaying = false,
-                errorMessage = "Unable to open audio file"
-            )
-            return
-        }
-
-        val audioTrack = createAudioTrack()
-        if (audioTrack == null) {
-            runCatching { stream.close() }
-            _state.value = PlaybackState(
-                activeRecordingId = recordingId,
-                isPlaying = false,
-                errorMessage = "Audio output unavailable"
-            )
-            return
-        }
-
-        track = audioTrack
-        val safeTotal = durationMs.coerceAtLeast(0L)
-        val clampedStart = startMs.coerceIn(0L, safeTotal)
-        currentStartMs = clampedStart
-        _state.value = PlaybackState(
-            activeRecordingId = recordingId,
-            isPlaying = true,
-            positionMs = clampedStart,
-            durationMs = safeTotal,
-            errorMessage = null
-        )
-
-        requestAudioFocus()
-        playJob = scope.launch {
-            try {
-                stream.use { input ->
-                    // Skip ahead to requested seek position
-                    var toSkip = (clampedStart * bytesPerMs) and -2L
-                    val skipBuf = ByteArray(4096)
-                    while (toSkip > 0L && isActive && _state.value.isPlaying) {
-                        val n = input.read(skipBuf, 0, minOf(toSkip, skipBuf.size.toLong()).toInt())
-                        if (n <= 0) break
-                        toSkip -= n
-                    }
-
-                    audioTrack.play()
-                    val headStart = runCatching { audioTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L)
-                    var framesWritten = 0L
-                    val buf = ByteArray(4096)
-                    val outBuf = ByteArray(4098)
-                    var carryByte: Byte? = null
-
-                    while (isActive && _state.value.isPlaying) {
-                        val n = input.read(buf)
-                        if (n < 0) break
-                        if (n == 0) continue
-
-                        var offset = 0
-                        if (carryByte != null) {
-                            outBuf[0] = carryByte
-                            carryByte = null
-                            offset = 1
-                        }
-                        System.arraycopy(buf, 0, outBuf, offset, n)
-                        val total = offset + n
-                        val evenBytes = total and -2
-                        if (total > evenBytes) carryByte = outBuf[evenBytes]
-                        if (evenBytes <= 0) continue
-
-                        val written = audioTrack.write(outBuf, 0, evenBytes, AudioTrack.WRITE_BLOCKING)
-                        if (written < 0) break
-                        framesWritten += (written / 2)
-
-                        val heardFrames = currentHeardFrames(audioTrack, headStart)
-                        val heardMs = (clampedStart + (heardFrames * 1000L) / sampleRate)
-                            .coerceAtLeast(0L)
-                        _state.update {
-                            it.copy(
-                                positionMs = if (safeTotal > 0L) heardMs.coerceAtMost(safeTotal) else heardMs,
-                                durationMs = maxOf(it.durationMs, heardMs)
-                            )
-                        }
-                    }
-
-                    if (framesWritten == 0L && isActive) {
+        setOnErrorListener { _, what, extra ->
+            scope.launch {
+                opMutex.withLock {
+                    if (_state.value.activeRecordingId == recordingId) {
+                        progressJob?.cancel()
+                        progressJob = null
+                        abandonAudioFocus()
                         _state.update {
                             it.copy(
                                 isPlaying = false,
-                                positionMs = 0L,
-                                errorMessage = "No speech audio saved (silence trimmed)"
+                                errorMessage = "Playback error ($what/$extra)"
                             )
                         }
-                    } else if (isActive && _state.value.isPlaying) {
-                        drainAudioTrackCleanly(
-                            activeTrack = audioTrack,
-                            headStart = headStart,
-                            totalFramesWritten = framesWritten,
-                            startMs = clampedStart,
-                            totalMs = maxOf(safeTotal, clampedStart + (framesWritten * 1000L) / sampleRate)
-                        )
-                        _state.update { it.copy(isPlaying = false, positionMs = 0L) }
                     }
                 }
-            } catch (e: Exception) {
-                if (isActive) {
-                    _state.update { it.copy(isPlaying = false, errorMessage = "Playback failed: ${e.message ?: "error"}") }
+            }
+            true
+        }
+    }
+
+    private fun prepareUnlinkedFdFallback(recordingId: String): Triple<MediaPlayer, FileInputStream, Long> {
+        val tmpDir = File(appContext.cacheDir, "playback_tmp").apply { mkdirs() }
+        // Clean any leftovers
+        tmpDir.listFiles()?.forEach { runCatching { it.delete() } }
+        val tmpWav = File(tmpDir, "active.wav")
+
+        val pcmBuffer = ByteArrayOutputStream()
+        cryptoStore.openDecryptedInput(recordingId).use { input ->
+            val buf = ByteArray(16_384)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                pcmBuffer.write(buf, 0, n)
+            }
+        }
+        val rawPcm = pcmBuffer.toByteArray()
+        val alignedLen = (rawPcm.size and -2).toLong()
+        if (alignedLen < 2L) {
+            error("Audio file is empty")
+        }
+
+        FileOutputStream(tmpWav).use { out ->
+            out.write(WavVirtualStream.buildWavHeader(alignedLen, sampleRate))
+            out.write(rawPcm, 0, alignedLen.toInt())
+        }
+
+        val fis = FileInputStream(tmpWav)
+        // Unlink immediately so zero plaintext file exists on disk while the open FD plays
+        runCatching { tmpWav.delete() }
+
+        val mp = buildMediaPlayer(recordingId)
+        try {
+            mp.setDataSource(fis.fd)
+            mp.prepare()
+            return Triple(mp, fis, alignedLen)
+        } catch (e: Exception) {
+            runCatching { mp.release() }
+            runCatching { fis.close() }
+            throw e
+        }
+    }
+
+    private fun startProgressLoopLocked(recordingId: String, totalMs: Long) {
+        progressJob?.cancel()
+        progressJob = scope.launch {
+            while (isActive && _state.value.isPlaying && _state.value.activeRecordingId == recordingId) {
+                val mp = mediaPlayer ?: break
+                val pos = runCatching { mp.currentPosition.toLong() }.getOrDefault(-1L)
+                if (pos >= 0L) {
+                    _state.update { it.copy(positionMs = pos.coerceIn(0L, totalMs.coerceAtLeast(pos))) }
                 }
-            } finally {
-                runCatching { audioTrack.stop(); audioTrack.release() }
-                if (track === audioTrack) track = null
-                abandonAudioFocus()
+                delay(100L)
             }
         }
     }
 
-    private suspend fun drainAudioTrackCleanly(
-        activeTrack: AudioTrack,
-        headStart: Long,
-        totalFramesWritten: Long,
-        startMs: Long,
-        totalMs: Long
-    ) {
-        if (totalFramesWritten <= 0L) {
-            runCatching { activeTrack.stop() }
-            return
-        }
-        runCatching { activeTrack.stop() }
-        val maxWaitMs = ((totalFramesWritten * 1000L) / sampleRate).coerceAtMost(4_000L) + 250L
-        val deadline = System.currentTimeMillis() + maxWaitMs
-        var lastHead = -1L
-        var stalledChecks = 0
-
-        while (System.currentTimeMillis() < deadline && _state.value.isPlaying) {
-            val heard = currentHeardFrames(activeTrack, headStart)
-            val heardMs = (startMs + (heard * 1000L) / sampleRate)
-                .coerceIn(0L, totalMs.coerceAtLeast(1L))
-            _state.update { it.copy(positionMs = heardMs) }
-            if (heard >= totalFramesWritten) break
-            if (heard == lastHead) {
-                stalledChecks += 1
-                if (stalledChecks >= 10) break // ~250ms with no head movement -> drained
-            } else {
-                stalledChecks = 0
-                lastHead = heard
+    private fun resetAudioRouteForMediaPlayback() {
+        val am = audioManager ?: return
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.clearCommunicationDevice()
             }
-            delay(25L)
+            if (am.mode != AudioManager.MODE_NORMAL) {
+                am.mode = AudioManager.MODE_NORMAL
+            }
         }
-    }
-
-    private fun currentHeardFrames(activeTrack: AudioTrack, headStart: Long): Long {
-        val current = runCatching { activeTrack.playbackHeadPosition.toLong() and 0xFFFFFFFFL }
-            .getOrDefault(headStart)
-        return (current - headStart).coerceAtLeast(0L)
     }
 
     private fun requestAudioFocus() {
@@ -534,13 +400,18 @@ class EncryptedPcmPlayer(
 
     private suspend fun stopLocked() {
         _state.update { it.copy(isPlaying = false) }
-        playJob?.cancelAndJoin()
-        playJob = null
-        track?.runCatching { stop(); release() }
-        channel?.runCatching { close() }
-        track = null
-        channel = null
-        currentStartMs = 0L
+        progressJob?.cancelAndJoin()
+        progressJob = null
+        mediaPlayer?.runCatching {
+            if (isPlaying) stop()
+            reset()
+            release()
+        }
+        mediaPlayer = null
+        activeDataSource?.runCatching { close() }
+        activeDataSource = null
+        activeFallbackFis?.runCatching { close() }
+        activeFallbackFis = null
         abandonAudioFocus()
         _state.value = PlaybackState()
     }

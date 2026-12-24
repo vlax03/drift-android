@@ -13,6 +13,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.MediaMetadata
 import android.media.MediaRecorder
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
@@ -117,13 +118,14 @@ class CaptureService : Service() {
         when (intent?.action) {
             ACTION_TOGGLE_PAUSE -> togglePauseResume()
             ACTION_FINISH_SESSION -> finishSession()
+            Intent.ACTION_MEDIA_BUTTON -> handleMediaButtonIntent(intent)
         }
         return START_NOT_STICKY
     }
 
     override fun onCreate() {
         super.onCreate()
-        cryptoStore = CryptoAudioStore(this)
+        cryptoStore = CryptoAudioStore.get(this)
         modelDownloader = ModelDownloader(this)
         settingsStore = DriftSettingsStore(this)
         speechEngine = LocalSpeechEngine(modelDownloader.modelsDir)
@@ -154,40 +156,33 @@ class CaptureService : Service() {
 
     private fun initMediaSession() {
         val session = MediaSession(this, "DriftCaptureSession")
+        session.setMetadata(
+            MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, "Drift")
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, "Audio Capture")
+                .build()
+        )
+        val mediaBtnIntent = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, CaptureService::class.java).setAction(Intent.ACTION_MEDIA_BUTTON),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        session.setMediaButtonReceiver(mediaBtnIntent)
         session.setCallback(object : MediaSession.Callback() {
             override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
-                val event: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
-                } else {
-                    @Suppress("DEPRECATION")
-                    mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
-                }
-                if (event != null && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                    when (event.keyCode) {
-                        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-                        KeyEvent.KEYCODE_HEADSETHOOK -> {
-                            handleHeadphoneToggle()
-                            return true
-                        }
-                        KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                            handleHeadphonePlay()
-                            return true
-                        }
-                        KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                            handleHeadphonePause()
-                            return true
-                        }
-                    }
-                }
-                return super.onMediaButtonEvent(mediaButtonIntent)
+                return handleMediaButtonIntent(mediaButtonIntent) ||
+                    super.onMediaButtonEvent(mediaButtonIntent)
             }
 
+            // Bluetooth AVRCP headsets with no A2DP music stream routinely send onPlay()
+            // even when pressing the single action button to PAUSE an active recording.
             override fun onPlay() {
-                handleHeadphonePlay()
+                handleHeadphoneToggle()
             }
 
             override fun onPause() {
-                handleHeadphonePause()
+                handleHeadphoneToggle()
             }
 
             override fun onStop() {
@@ -197,37 +192,44 @@ class CaptureService : Service() {
         mediaSession = session
     }
 
+    private fun handleMediaButtonIntent(mediaButtonIntent: Intent): Boolean {
+        val event: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+        }
+        if (event == null) return false
+
+        val isSupportedKey = when (event.keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_PLAY,
+            KeyEvent.KEYCODE_MEDIA_PAUSE,
+            KeyEvent.KEYCODE_HEADSETHOOK -> true
+            else -> false
+        }
+        if (!isSupportedKey) return false
+
+        // Consume both ACTION_DOWN and ACTION_UP so events never leak to Spotify/YouTube Music
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            handleHeadphoneToggle()
+        }
+        return true
+    }
+
     private fun handleHeadphoneToggle() {
         val now = System.currentTimeMillis()
-        if (now - lastMediaButtonToggleMs < 350L) return
+        val action = resolveHeadphoneButtonAction(
+            hasActiveSession = _state.value.hasActiveSession,
+            isPausedByUser = _state.value.isPausedByUser,
+            lastToggleMs = lastMediaButtonToggleMs,
+            nowMs = now
+        ) ?: return
         lastMediaButtonToggleMs = now
 
-        if (!_state.value.hasActiveSession) {
-            startCapture()
-        } else {
-            togglePauseResume()
-        }
-    }
-
-    private fun handleHeadphonePlay() {
-        val now = System.currentTimeMillis()
-        if (now - lastMediaButtonToggleMs < 350L) return
-        lastMediaButtonToggleMs = now
-
-        if (!_state.value.hasActiveSession) {
-            startCapture()
-        } else if (_state.value.isPausedByUser) {
-            togglePauseResume()
-        }
-    }
-
-    private fun handleHeadphonePause() {
-        val now = System.currentTimeMillis()
-        if (now - lastMediaButtonToggleMs < 350L) return
-        lastMediaButtonToggleMs = now
-
-        if (_state.value.hasActiveSession && !_state.value.isPausedByUser) {
-            togglePauseResume()
+        when (action) {
+            HeadphoneAction.START -> startCapture()
+            HeadphoneAction.PAUSE, HeadphoneAction.RESUME -> togglePauseResume()
         }
     }
 
@@ -245,7 +247,7 @@ class CaptureService : Service() {
                     PlaybackState.ACTION_PLAY_PAUSE or
                     PlaybackState.ACTION_STOP
             )
-            .setState(pbState, PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1f)
+            .setState(pbState, PlaybackState.PLAYBACK_POSITION_UNKNOWN, if (recording) 1f else 0f)
             .build()
         session.setPlaybackState(state)
         session.isActive = active
@@ -323,10 +325,13 @@ class CaptureService : Service() {
             var speechSavedMs = 0L
 
             try {
-                // Play Ding BEFORE engaging Bluetooth SCO / starting mic so it sounds crisp and isn't recorded
+                // Play Ding BEFORE engaging Bluetooth SCO / starting mic so it sounds crisp and isn't recorded.
+                // Re-assert MediaSession right after USAGE_MEDIA audio so Android pins Drift at the top
+                // of the Bluetooth AVRCP media button stack.
                 if (currentSettings.audioCuesEnabled) {
                     AudioCuePlayer.playDing()
                 }
+                updateMediaSessionPlaybackState(recording = true, active = true)
 
                 dao.upsertRecording(
                     RecordingEntity(
@@ -712,11 +717,11 @@ class CaptureService : Service() {
 
     private fun requestAudioFocus() {
         val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+            .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
 
-        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(attrs)
             .setOnAudioFocusChangeListener { change ->
                 when (change) {
@@ -741,6 +746,7 @@ class CaptureService : Service() {
 
     private fun releaseFocusAndWakeLock() {
         focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        focusRequest = null
         if (wakeLock?.isHeld == true) wakeLock?.release()
     }
 
@@ -801,8 +807,31 @@ class CaptureService : Service() {
         super.onDestroy()
     }
 
+    enum class HeadphoneAction { START, PAUSE, RESUME }
+
     companion object {
         const val ACTION_TOGGLE_PAUSE = "com.drift.recorder.ACTION_TOGGLE_PAUSE"
         const val ACTION_FINISH_SESSION = "com.drift.recorder.ACTION_FINISH_SESSION"
+        const val HEADPHONE_DEBOUNCE_MS = 450L
+
+        /**
+         * Resolves any single-button Bluetooth/wired headphone media event (PLAY, PAUSE,
+         * PLAY_PAUSE, or HEADSETHOOK) into a debounced START / PAUSE / RESUME transition.
+         * Because Bluetooth headsets with no A2DP music stream routinely emit KEYCODE_MEDIA_PLAY
+         * on every button tap, pressing while recording always PAUSES cleanly.
+         */
+        fun resolveHeadphoneButtonAction(
+            hasActiveSession: Boolean,
+            isPausedByUser: Boolean,
+            lastToggleMs: Long,
+            nowMs: Long
+        ): HeadphoneAction? {
+            if (nowMs - lastToggleMs < HEADPHONE_DEBOUNCE_MS) return null
+            return when {
+                !hasActiveSession -> HeadphoneAction.START
+                isPausedByUser -> HeadphoneAction.RESUME
+                else -> HeadphoneAction.PAUSE
+            }
+        }
     }
 }

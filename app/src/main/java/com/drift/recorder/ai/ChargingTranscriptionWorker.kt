@@ -51,7 +51,7 @@ class ChargingTranscriptionWorker(
     override suspend fun doWork(): Result = workerMutex.withLock {
         val db = DriftDatabase.get(applicationContext)
         val dao = db.dao()
-        val cryptoStore = CryptoAudioStore(applicationContext)
+        val cryptoStore = CryptoAudioStore.get(applicationContext)
         val settings = DriftSettingsStore(applicationContext).current
         val downloader = ModelDownloader(applicationContext)
 

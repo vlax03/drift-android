@@ -39,19 +39,19 @@ class CryptoAudioStore(context: Context) {
         val file = audioFile(sessionId)
         val rawOut = FileOutputStream(file)
         // Session ID bound as Associated Data (AAD) prevents file-swapping attacks
-        val encryptedOut = streamingAead.newEncryptingStream(rawOut, sessionId.toByteArray())
+        val encryptedOut = streamingAead.newEncryptingStream(rawOut, sessionId.toByteArray(Charsets.UTF_8))
         return file to encryptedOut
     }
 
     fun openDecryptedInput(sessionId: String): InputStream {
         val file = audioFile(sessionId)
-        return streamingAead.newDecryptingStream(FileInputStream(file), sessionId.toByteArray())
+        return streamingAead.newDecryptingStream(FileInputStream(file), sessionId.toByteArray(Charsets.UTF_8))
     }
 
     fun openSeekableDecryptedChannel(sessionId: String): SeekableByteChannel {
         val file = audioFile(sessionId)
         val fileChannel = FileChannel.open(file.toPath(), StandardOpenOption.READ)
-        return streamingAead.newSeekableDecryptingChannel(fileChannel, sessionId.toByteArray())
+        return streamingAead.newSeekableDecryptingChannel(fileChannel, sessionId.toByteArray(Charsets.UTF_8))
     }
 
     fun hasAudioFile(sessionId: String): Boolean {
@@ -104,5 +104,15 @@ class CryptoAudioStore(context: Context) {
             idx.delete()
         }
         return freed
+    }
+
+    companion object {
+        @Volatile
+        private var instance: CryptoAudioStore? = null
+
+        fun get(context: Context): CryptoAudioStore =
+            instance ?: synchronized(this) {
+                instance ?: CryptoAudioStore(context.applicationContext).also { instance = it }
+            }
     }
 }

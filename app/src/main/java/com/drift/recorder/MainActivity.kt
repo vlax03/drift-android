@@ -141,7 +141,7 @@ class MainActivity : ComponentActivity() {
 
         db = DriftDatabase.get(this)
         settingsStore = DriftSettingsStore(this)
-        cryptoStore = CryptoAudioStore(this)
+        cryptoStore = CryptoAudioStore.get(this)
         player = EncryptedPcmPlayer(this, cryptoStore)
         modelDownloader = ModelDownloader(this)
         appUpdater = AppUpdater(this)

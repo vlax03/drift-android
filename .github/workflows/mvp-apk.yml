@@ -28,30 +28,31 @@ jobs:
       - name: Build debug APK
         run: ./gradlew assembleDebug
 
-      - name: Package V4.1 MVP APK & checksum
+      - name: Package V4.2 MVP APK & checksum
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.4.1-mvp.apk
-          (cd dist && sha256sum drift-v0.4.1-mvp.apk > SHA256SUMS.txt)
+          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.4.2-mvp.apk
+          (cd dist && sha256sum drift-v0.4.2-mvp.apk > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
-      - name: Publish v0.4.1 (V4 Minimalist MVP)
+      - name: Publish v0.4.2 (V4 Minimalist MVP)
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v0.4.1
-          name: Drift v0.4.1 (V4 Minimalist MVP — Silence & Playback Fix)
+          tag_name: v0.4.2
+          name: Drift v0.4.2 (V4 Minimalist MVP — MediaPlayer Playback & BT Pause Fix)
           prerelease: true
           body: |
-            Minimalist **V4 MVP (`v0.4.1`)** for Android 10+ (`arm64-v8a`), English-only & local-first.
+            Minimalist **V4 MVP (`v0.4.2`)** for Android 10+ (`arm64-v8a`), English-only & local-first.
 
-            ### Fixes in `v0.4.1`
-            - **Library Audio Playback Fixed:**
-              - Fixed `EncryptedPcmPlayer` calling `AudioTrack.pause()` on EOF before buffered PCM finished playing to the speaker — now drains cleanly via `stop()` + `playbackHeadPosition` tracking so every clip plays all the way through and replays cleanly.
-              - Handled Tink `StreamingAeadSeekableDecryptingChannel` 0-byte reads, added transient media `AudioFocus`, immediate focus release when finishing capture, brief retry right after `SAVE`, sequential decryption fallback, and visible error/empty-audio feedback.
-            - **Silence Reduction Fixed & Verified (`SilenceTrimmer`):**
-              - Removed stacked double-hangover (`1.63s` -> `~0.35s` tail + `256ms` pre-roll), tightened Silero VAD (`minSilenceDuration = 0.25s`, `minSpeechDuration = 0.15s`), added dead-air RMS floor override and short-word energy fallback.
-              - Library now displays trimmed saved audio duration and a compact `· Xs trimmed` indicator whenever dead air is removed.
-            - **Unit-Tested:** Includes automated tests verifying >60% reduction on 20s speech+silence recordings, sticky-VAD dead-air override, 100% pure-silence trimming, short-word retention, and Tink 0-byte channel reads.
+            ### Fixes in `v0.4.2`
+            - **Native `MediaPlayer` Audio Playback (Zero Plaintext on Disk):**
+              - Replaced raw 16 kHz `AudioTrack` playback with Android's native **`MediaPlayer`** backed by `WavVirtualStream` (`MediaDataSource` wrapping Tink's seekable decrypting channel with an in-memory 44-byte WAV header) plus an automatic unlinked-FD fallback for unusual OEM HALs.
+              - Automatically resets Bluetooth communication routing (`clearCommunicationDevice` + `MODE_NORMAL`) before playing and shares a singleton `CryptoAudioStore` across Capture, Library, and background transcription.
+            - **Bluetooth Headphone Pause & Resume Fixed:**
+              - Single-button Bluetooth headsets often emit `KEYCODE_MEDIA_PLAY` / `onPlay()` on *every* press while no A2DP music is streaming — Drift now routes `PLAY`, `PAUSE`, `PLAY_PAUSE`, and `HEADSETHOOK` events to cleanly toggle Pause ↔ Resume with a 450 ms debounce.
+              - Upgraded `CaptureService` audio focus to `USAGE_MEDIA` + `AUDIOFOCUS_GAIN` with `MediaMetadata` and `setMediaButtonReceiver` so Drift stays pinned above background music apps for headset buttons.
+            - **Bluetooth Mic Silence Trimmer Calibration:**
+              - Tuned dead-air RMS floor to `0.0008f` so quieter Bluetooth HFP headset mics are never accidentally trimmed as silence.
           files: |
-            dist/drift-v0.4.1-mvp.apk
+            dist/drift-v0.4.2-mvp.apk
             dist/SHA256SUMS.txt

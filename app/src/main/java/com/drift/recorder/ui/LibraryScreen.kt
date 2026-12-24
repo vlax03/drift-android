@@ -672,23 +672,12 @@ fun LibraryScreen(
                             ) {
                                 // Audio file block
                                 if (!item.audioDeleted) {
-                                    val noSpeechCaptured = item.transcriptionStatus != TranscriptionStatus.RECORDING &&
-                                        item.speechDurationMs == 0L && item.durationMs > 0L
-
                                     Surface(
                                         color = DriftColors.IceWash.copy(alpha = 0.45f),
                                         shape = RoundedCornerShape(10.dp),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        if (noSpeechCaptured) {
-                                            Text(
-                                                text = "No speech audio saved (silence trimmed)",
-                                                color = DriftColors.InkBlack.copy(alpha = 0.6f),
-                                                fontSize = 12.sp,
-                                                modifier = Modifier.padding(12.dp)
-                                            )
-                                        } else {
-                                            Column(modifier = Modifier.padding(12.dp)) {
+                                        Column(modifier = Modifier.padding(12.dp)) {
                                                 MinimalWaveformScrubber(
                                                     progress = if (itemDuration > 0L) {
                                                         (itemPosition.toFloat() / itemDuration).coerceIn(0f, 1f)
@@ -780,7 +769,6 @@ fun LibraryScreen(
                                                     )
                                                 }
                                             }
-                                        }
                                     }
 
                                     Spacer(Modifier.height(10.dp))

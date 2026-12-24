@@ -6,8 +6,10 @@ import com.drift.recorder.ai.ConversationDiarizer
 import com.drift.recorder.ai.LiveSpeakerTracker
 import com.drift.recorder.ai.SpeakerTurn
 import com.drift.recorder.ai.TranscriptValidator
+import com.drift.recorder.audio.CaptureService
 import com.drift.recorder.audio.EncryptedPcmPlayer
 import com.drift.recorder.audio.SilenceTrimmer
+import com.drift.recorder.audio.WavVirtualStream
 import com.drift.recorder.data.DriftSettings
 import com.drift.recorder.data.InputValidator
 import com.drift.recorder.data.RecordingEntity
@@ -457,5 +459,102 @@ class DriftSmokeTest {
 
         val eofRead = EncryptedPcmPlayer.readChannelWithZeroRetry(fakeChannel, buf)
         assertEquals(-1, eofRead)
+    }
+
+    @Test
+    fun wavVirtualStreamServesHeaderSpanningReadsAndRandomSeeks() {
+        val pcm = ByteArray(100) { i -> (i + 1).toByte() }
+        var transientZerosLeft = 2
+        val fakePcmChannel = object : SeekableByteChannel {
+            private var open = true
+            private var pos = 0L
+            override fun read(dst: ByteBuffer): Int {
+                if (transientZerosLeft > 0) {
+                    transientZerosLeft -= 1
+                    return 0
+                }
+                if (pos >= pcm.size) return -1
+                val count = minOf(dst.remaining(), pcm.size - pos.toInt())
+                dst.put(pcm, pos.toInt(), count)
+                pos += count
+                return count
+            }
+            override fun write(src: ByteBuffer): Int = throw UnsupportedOperationException()
+            override fun position(): Long = pos
+            override fun position(newPosition: Long): SeekableByteChannel { pos = newPosition; return this }
+            override fun size(): Long = pcm.size.toLong()
+            override fun truncate(size: Long): SeekableByteChannel = throw UnsupportedOperationException()
+            override fun isOpen(): Boolean = open
+            override fun close() { open = false }
+        }
+
+        WavVirtualStream(fakePcmChannel, pcm.size.toLong()).use { stream ->
+            assertEquals(144L, stream.totalSize)
+
+            // 1. Read WAV magic header
+            val hdr = ByteArray(12)
+            assertEquals(12, stream.readAt(0L, hdr, 0, 12))
+            assertEquals("RIFF", String(hdr, 0, 4, Charsets.US_ASCII))
+            assertEquals("WAVE", String(hdr, 8, 4, Charsets.US_ASCII))
+
+            // 2. Read spanning header boundary [36..54) -> 8 bytes header ("data" + size) + 10 bytes PCM
+            val span = ByteArray(18)
+            assertEquals(18, stream.readAt(36L, span, 0, 18))
+            assertEquals("data", String(span, 0, 4, Charsets.US_ASCII))
+            assertEquals(1.toByte(), span[8])
+            assertEquals(10.toByte(), span[17])
+
+            // 3. Random seek into middle of PCM [94..104) -> pcm[50..60)
+            val mid = ByteArray(10)
+            assertEquals(10, stream.readAt(94L, mid, 0, 10))
+            assertEquals(51.toByte(), mid[0])
+            assertEquals(60.toByte(), mid[9])
+
+            // 4. EOF returns -1
+            assertEquals(-1, stream.readAt(144L, mid, 0, 10))
+        }
+    }
+
+    @Test
+    fun headphoneButtonActionTogglesPauseAndResumeWithDebounce() {
+        // Idle -> START
+        assertEquals(
+            CaptureService.HeadphoneAction.START,
+            CaptureService.resolveHeadphoneButtonAction(
+                hasActiveSession = false,
+                isPausedByUser = false,
+                lastToggleMs = 0L,
+                nowMs = 1_000L
+            )
+        )
+        // Actively recording + headphone press (even if headset sent KEYCODE_MEDIA_PLAY!) -> PAUSE
+        assertEquals(
+            CaptureService.HeadphoneAction.PAUSE,
+            CaptureService.resolveHeadphoneButtonAction(
+                hasActiveSession = true,
+                isPausedByUser = false,
+                lastToggleMs = 1_000L,
+                nowMs = 2_000L
+            )
+        )
+        // Rapid duplicate callback within 450 ms -> debounced (null)
+        assertNull(
+            CaptureService.resolveHeadphoneButtonAction(
+                hasActiveSession = true,
+                isPausedByUser = true,
+                lastToggleMs = 2_000L,
+                nowMs = 2_200L
+            )
+        )
+        // Paused + next headphone press -> RESUME
+        assertEquals(
+            CaptureService.HeadphoneAction.RESUME,
+            CaptureService.resolveHeadphoneButtonAction(
+                hasActiveSession = true,
+                isPausedByUser = true,
+                lastToggleMs = 2_000L,
+                nowMs = 2_600L
+            )
+        )
     }
 }
