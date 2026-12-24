@@ -84,7 +84,7 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.11.0")
 
     // Local Speech-to-Text + Silero VAD (verify latest tag/AAR URL during pre-flight)
     implementation("com.github.k2-fsa.sherpa-onnx:sherpa-onnx:v2.0.1")
