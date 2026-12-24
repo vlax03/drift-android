@@ -76,10 +76,15 @@ class ModelDownloader(context: Context) {
             val conn = (URL(asset.url).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
                 connectTimeout = 15_000
-                readTimeout = 30_000
+                readTimeout = 60_000
+                setRequestProperty("User-Agent", "Drift-Android")
             }
 
             try {
+                val status = conn.responseCode
+                check(status in 200..299) {
+                    "HTTP $status downloading ${asset.relativePath}"
+                }
                 val totalBytes = conn.contentLengthLong.coerceAtLeast(1L)
                 var downloaded = 0L
                 val buf = ByteArray(16_384)
@@ -109,7 +114,10 @@ class ModelDownloader(context: Context) {
                 check(actualHash.equals(asset.expectedSha256, ignoreCase = true)) {
                     "Checksum mismatch for ${asset.relativePath}"
                 }
-                temp.renameTo(target)
+                if (target.exists()) target.delete()
+                check(temp.renameTo(target)) {
+                    "Failed to save ${asset.relativePath}"
+                }
                 withContext(Dispatchers.Main) {
                     onProgress(index + 1, requiredAssets.size, 1f, target.name)
                 }

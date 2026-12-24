@@ -35,6 +35,7 @@ class AppUpdater(private val context: Context) {
                 useCaches = false
             }
             val jsonText = try {
+                check(conn.responseCode in 200..299) { "HTTP ${conn.responseCode}" }
                 conn.inputStream.bufferedReader().use { it.readText() }
             } finally {
                 conn.disconnect()
@@ -66,9 +67,11 @@ class AppUpdater(private val context: Context) {
             instanceFollowRedirects = true
             connectTimeout = 15_000
             readTimeout = 30_000
+            setRequestProperty("User-Agent", "Drift-Android")
         }
 
         try {
+            check(conn.responseCode in 200..299) { "HTTP ${conn.responseCode} downloading update" }
             val total = conn.contentLengthLong.coerceAtLeast(1L)
             var readTotal = 0L
             val buf = ByteArray(16_384)

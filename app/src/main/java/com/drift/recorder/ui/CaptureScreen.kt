@@ -44,6 +44,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import com.drift.recorder.ai.SUPPORTED_TARGET_LANGUAGES
 import com.drift.recorder.audio.CaptureState
 import kotlin.math.PI
 import kotlin.math.sin
@@ -64,6 +68,7 @@ fun CaptureScreen(
     isDownloadingModels: Boolean,
     modelStatusText: String?,
     modelProgress: Float,
+    onSelectLanguage: (String?) -> Unit,
     onDownloadModels: () -> Unit,
     onToggleRecord: () -> Unit
 ) {
@@ -109,7 +114,35 @@ fun CaptureScreen(
             }
         }
 
-        Spacer(Modifier.height(22.dp))
+        Spacer(Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SUPPORTED_TARGET_LANGUAGES.forEach { option ->
+                val selected = state.targetLanguageCode == option.code
+                Surface(
+                    color = if (selected) DriftColors.IceWash else DriftColors.CanvasWhite,
+                    shape = CircleShape,
+                    modifier = Modifier.clickable { onSelectLanguage(option.code) }
+                ) {
+                    Text(
+                        text = option.label,
+                        color = if (selected) DriftColors.BlueInk else DriftColors.InkBlack.copy(alpha = 0.45f),
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        letterSpacing = 0.8.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
 
         Text(
             text = formatElapsed(state.elapsedMs),
@@ -120,14 +153,14 @@ fun CaptureScreen(
             letterSpacing = (-1).sp
         )
 
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(12.dp))
 
         AcousticHorizonWave(
             amplitude = state.rmsAmplitude,
             isActive = state.isRecording,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(170.dp)
+                .height(155.dp)
         )
 
         if (!modelsReady) {
@@ -140,7 +173,7 @@ fun CaptureScreen(
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Text(
-                        text = modelStatusText ?: "Download local speech models once (~50 MB) for offline transcription.",
+                        text = modelStatusText ?: "Download local speech models once (~120 MB) for offline transcription.",
                         color = DriftColors.InkBlack,
                         fontSize = 13.sp,
                         lineHeight = 18.sp

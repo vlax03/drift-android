@@ -18,6 +18,27 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.File
 
+data class TargetLanguageOption(
+    val label: String,
+    val code: String?
+)
+
+val SUPPORTED_TARGET_LANGUAGES = listOf(
+    TargetLanguageOption("OFF", null),
+    TargetLanguageOption("ES", TranslateLanguage.SPANISH),
+    TargetLanguageOption("FR", TranslateLanguage.FRENCH),
+    TargetLanguageOption("DE", TranslateLanguage.GERMAN),
+    TargetLanguageOption("PT", TranslateLanguage.PORTUGUESE),
+    TargetLanguageOption("IT", TranslateLanguage.ITALIAN),
+    TargetLanguageOption("JA", TranslateLanguage.JAPANESE),
+    TargetLanguageOption("ZH", TranslateLanguage.CHINESE)
+)
+
+data class PendingUtterance(
+    val timestampMs: Long,
+    val samples: FloatArray
+)
+
 data class TranscriptChunk(
     val timestampMs: Long,
     val originalText: String,
@@ -27,7 +48,8 @@ data class TranscriptChunk(
 
 /**
  * Loads ONNX models from filesDir/models/ downloaded by ModelDownloader.
- * Verify sherpa-onnx Kotlin config parameter names against the AAR version in app/build.gradle.kts.
+ * VAD and STT/translation are separated so CaptureService can record PCM
+ * without stalling during Moonshine decode or ML Kit pack downloads.
  */
 class LocalSpeechEngine(private val modelsDir: File) {
 
@@ -36,8 +58,8 @@ class LocalSpeechEngine(private val modelsDir: File) {
     private val langId = LanguageIdentification.getClient()
     private val translatorCache = mutableMapOf<String, Translator>()
 
-    var targetLanguageCode: String = TranslateLanguage.SPANISH
-    var translationEnabled: Boolean = true
+    @Volatile
+    var targetLanguageCode: String? = TranslateLanguage.SPANISH
 
     suspend fun initialize() = withContext(Dispatchers.Default) {
         if (recognizer != null) return@withContext
@@ -51,7 +73,8 @@ class LocalSpeechEngine(private val modelsDir: File) {
                 threshold = 0.5f,
                 minSilenceDuration = 0.45f,
                 minSpeechDuration = 0.25f,
-                windowSize = 512
+                windowSize = 512,
+                maxSpeechDuration = 10.0f
             ),
             sampleRate = 16000,
             numThreads = 1,
@@ -77,63 +100,103 @@ class LocalSpeechEngine(private val modelsDir: File) {
         recognizer = OfflineRecognizer(assetManager = null, config = sttConfig)
     }
 
-    suspend fun feedAudio(
-        samples: FloatArray,
-        elapsedMs: Long,
-        onSegmentReady: (TranscriptChunk) -> Unit
-    ): Boolean = withContext(Dispatchers.Default) {
-        val activeVad = vad ?: return@withContext false
-        val activeStt = recognizer ?: return@withContext false
-
+    /**
+     * Fast path executed on the capture thread. Returns speech state and any
+     * completed utterances ready for background STT + translation.
+     */
+    fun acceptAudioForVad(samples: FloatArray, elapsedMs: Long): Pair<Boolean, List<PendingUtterance>> {
+        val activeVad = vad ?: return false to emptyList()
         activeVad.acceptWaveform(samples)
         val isSpeaking = activeVad.isSpeechDetected()
 
+        val utterances = mutableListOf<PendingUtterance>()
         while (!activeVad.empty()) {
-            val speechSegment = activeVad.front()
+            val seg = activeVad.front()
             activeVad.pop()
-
-            val stream = activeStt.createStream()
-            stream.acceptWaveform(speechSegment.samples, sampleRate = 16000)
-            activeStt.decode(stream)
-            val text = activeStt.getResult(stream).text.trim()
-            stream.release()
-
-            if (text.isNotEmpty()) {
-                val (lang, translated) = translateOfflineIfEnabled(text)
-                onSegmentReady(
-                    TranscriptChunk(
-                        timestampMs = elapsedMs,
-                        originalText = text,
-                        translatedText = translated,
-                        detectedLang = lang
-                    )
+            if (seg.samples.isNotEmpty()) {
+                utterances += PendingUtterance(
+                    timestampMs = elapsedMs,
+                    samples = seg.samples.copyOf()
                 )
             }
         }
-        isSpeaking
+        return isSpeaking to utterances
     }
 
-    private suspend fun translateOfflineIfEnabled(text: String): Pair<String, String?> {
-        if (!translationEnabled) return "en" to null
+    /**
+     * Flushes any trailing speech in VAD when recording stops.
+     */
+    fun flushVad(elapsedMs: Long): List<PendingUtterance> {
+        val activeVad = vad ?: return emptyList()
+        activeVad.flush()
+        val utterances = mutableListOf<PendingUtterance>()
+        while (!activeVad.empty()) {
+            val seg = activeVad.front()
+            activeVad.pop()
+            if (seg.samples.isNotEmpty()) {
+                utterances += PendingUtterance(
+                    timestampMs = elapsedMs,
+                    samples = seg.samples.copyOf()
+                )
+            }
+        }
+        return utterances
+    }
+
+    suspend fun transcribeAndTranslate(
+        utterance: PendingUtterance,
+        onStatus: ((String?) -> Unit)? = null
+    ): TranscriptChunk? = withContext(Dispatchers.Default) {
+        val activeStt = recognizer ?: return@withContext null
+
+        val stream = activeStt.createStream()
+        val text = try {
+            stream.acceptWaveform(utterance.samples, sampleRate = 16000)
+            activeStt.decode(stream)
+            activeStt.getResult(stream).text.trim()
+        } finally {
+            stream.release()
+        }
+
+        if (text.isEmpty()) return@withContext null
+
+        val (lang, translated) = translateOfflineIfEnabled(text, onStatus)
+        TranscriptChunk(
+            timestampMs = utterance.timestampMs,
+            originalText = text,
+            translatedText = translated,
+            detectedLang = lang
+        )
+    }
+
+    private suspend fun translateOfflineIfEnabled(
+        text: String,
+        onStatus: ((String?) -> Unit)?
+    ): Pair<String, String?> {
+        val targetCode = targetLanguageCode ?: return "en" to null
 
         val detected = runCatching { langId.identifyLanguage(text).await() }
             .getOrDefault("und")
 
         val sourceCode = TranslateLanguage.fromLanguageTag(detected) ?: TranslateLanguage.ENGLISH
-        if (sourceCode == targetLanguageCode) return sourceCode to null
+        if (sourceCode == targetCode) return sourceCode to null
 
-        val pairKey = "$sourceCode->$targetLanguageCode"
+        val pairKey = "$sourceCode->$targetCode"
         val translator = translatorCache.getOrPut(pairKey) {
             val options = TranslatorOptions.Builder()
                 .setSourceLanguage(sourceCode)
-                .setTargetLanguage(targetLanguageCode)
+                .setTargetLanguage(targetCode)
                 .build()
             Translation.getClient(options)
         }
 
         val translated = runCatching {
+            onStatus?.invoke("Preparing offline pack ($targetCode)...")
             translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
+            onStatus?.invoke(null)
             translator.translate(text).await()
+        }.onFailure { err ->
+            onStatus?.invoke("Translation unavailable: ${err.message ?: "offline pack missing"}")
         }.getOrNull()
 
         return sourceCode to translated

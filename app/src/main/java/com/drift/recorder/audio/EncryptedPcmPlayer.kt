@@ -68,7 +68,7 @@ class EncryptedPcmPlayer(private val cryptoStore: CryptoAudioStore) {
             .build()
 
         track = audioTrack
-        val totalMs = if (durationMs > 0) durationMs else (ch.size() / bytesPerMs)
+        val totalMs = if (durationMs > 0) durationMs else (runCatching { ch.size() / bytesPerMs }.getOrDefault(0L))
         _state.value = PlaybackState(recordingId, isPlaying = true, positionMs = startMs, durationMs = totalMs)
 
         seekInternal(startMs)
@@ -102,7 +102,10 @@ class EncryptedPcmPlayer(private val cryptoStore: CryptoAudioStore) {
     private fun seekInternal(ms: Long) {
         // Align to 2-byte PCM sample boundary
         val byteOffset = (ms * bytesPerMs) and -2L
-        channel?.position(byteOffset.coerceAtMost(channel?.size() ?: 0L))
+        runCatching {
+            val size = channel?.size() ?: 0L
+            channel?.position(byteOffset.coerceAtMost(size))
+        }
     }
 
     private fun startLoop() {
@@ -116,18 +119,18 @@ class EncryptedPcmPlayer(private val cryptoStore: CryptoAudioStore) {
 
             while (isActive && _state.value.isPlaying) {
                 buf.clear()
-                val read = activeChannel.read(buf)
+                val read = runCatching { activeChannel.read(buf) }.getOrDefault(-1)
                 if (read <= 0) {
                     _state.update { it.copy(isPlaying = false, positionMs = 0L) }
-                    activeChannel.position(0L)
-                    activeTrack.pause()
+                    runCatching { activeChannel.position(0L) }
+                    runCatching { activeTrack.pause() }
                     break
                 }
                 buf.flip()
                 buf.get(pcmBytes, 0, read)
                 activeTrack.write(pcmBytes, 0, read)
 
-                val posMs = activeChannel.position() / bytesPerMs
+                val posMs = runCatching { activeChannel.position() / bytesPerMs }.getOrDefault(_state.value.positionMs)
                 _state.update { it.copy(positionMs = posMs) }
             }
         }

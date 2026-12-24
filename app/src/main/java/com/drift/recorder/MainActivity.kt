@@ -96,8 +96,12 @@ class MainActivity : ComponentActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { grants ->
-        if (grants[Manifest.permission.RECORD_AUDIO] == true) {
+    ) { _ ->
+        val micGranted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (micGranted) {
             startRecordingSafely()
         }
     }
@@ -203,6 +207,9 @@ class MainActivity : ComponentActivity() {
                         isDownloadingModels = isDownloadingModels,
                         modelStatusText = modelStatusText,
                         modelProgress = modelProgress,
+                        onSelectLanguage = { code ->
+                            captureService?.setTargetLanguage(code)
+                        },
                         onDownloadModels = {
                             isDownloadingModels = true
                             modelStatusText = "Starting model download..."
@@ -332,6 +339,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startRecordingSafely() {
+        if (!modelDownloader.areModelsReady()) return
         player.stop()
         val intent = Intent(this, CaptureService::class.java)
         ContextCompat.startForegroundService(this, intent)

@@ -1,6 +1,9 @@
 package com.drift.recorder
 
+import com.drift.recorder.ai.SUPPORTED_TARGET_LANGUAGES
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class DriftSmokeTest {
@@ -19,5 +22,13 @@ class DriftSmokeTest {
         val patch = 3
         val versionCode = major * 10000 + minor * 100 + patch
         assertEquals(10203, versionCode)
+    }
+
+    @Test
+    fun targetLanguagesIncludeOffAndUniqueCodes() {
+        assertNull(SUPPORTED_TARGET_LANGUAGES.first().code)
+        val enabled = SUPPORTED_TARGET_LANGUAGES.drop(1).mapNotNull { it.code }
+        assertTrue(enabled.size >= 7)
+        assertEquals(enabled.size, enabled.toSet().size)
     }
 }

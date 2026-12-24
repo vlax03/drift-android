@@ -21,18 +21,22 @@ import android.os.StatFs
 import androidx.core.app.NotificationCompat
 import com.drift.recorder.ai.LocalSpeechEngine
 import com.drift.recorder.ai.ModelDownloader
+import com.drift.recorder.ai.PendingUtterance
 import com.drift.recorder.ai.TranscriptChunk
 import com.drift.recorder.data.DriftDao
 import com.drift.recorder.data.DriftDatabase
 import com.drift.recorder.data.RecordingEntity
 import com.drift.recorder.data.SegmentEntity
 import com.drift.recorder.security.CryptoAudioStore
+import com.google.mlkit.nl.translate.TranslateLanguage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -57,6 +61,7 @@ data class CaptureState(
     val rmsAmplitude: Float = 0f,
     val elapsedMs: Long = 0L,
     val inputLabel: String = "PHONE MIC",
+    val targetLanguageCode: String? = TranslateLanguage.SPANISH,
     val statusNote: String? = null,
     val chunks: List<TranscriptChunk> = emptyList()
 )
@@ -74,6 +79,7 @@ class CaptureService : Service() {
     private lateinit var dao: DriftDao
 
     private var recordJob: Job? = null
+    private var sttJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var focusRequest: AudioFocusRequest? = null
     private val pendingRouteReset = AtomicBoolean(false)
@@ -112,15 +118,22 @@ class CaptureService : Service() {
         }
     }
 
+    fun setTargetLanguage(code: String?) {
+        speechEngine.targetLanguageCode = code
+        _state.update { it.copy(targetLanguageCode = code) }
+    }
+
     @SuppressLint("MissingPermission")
     fun startCapture() {
         if (_state.value.isRecording) return
         if (!hasSufficientStorage()) {
             _state.update { it.copy(statusNote = "Low storage (<150 MB free)") }
+            stopSelf()
             return
         }
         if (!modelDownloader.areModelsReady()) {
             _state.update { it.copy(statusNote = "Download local AI models first") }
+            stopSelf()
             return
         }
 
@@ -140,12 +153,17 @@ class CaptureService : Service() {
         val startTime = System.currentTimeMillis()
         pendingRouteReset.set(false)
 
+        val utteranceQueue = Channel<PendingUtterance>(
+            capacity = 64,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST
+        )
+
         _state.update {
             it.copy(
                 isRecording = true,
                 isPausedByFocus = false,
                 elapsedMs = 0L,
-                statusNote = null,
+                statusNote = "Initializing local speech engine...",
                 chunks = emptyList()
             )
         }
@@ -163,21 +181,47 @@ class CaptureService : Service() {
                 )
 
                 speechEngine.initialize()
-                val (_, encryptedStream) = cryptoStore.openEncryptedOutput(sessionId)
+                _state.update { it.copy(statusNote = null) }
 
+                // Dedicated consumer keeps Moonshine decode and ML Kit downloads off the AudioRecord loop
+                sttJob = serviceScope.launch {
+                    for (utterance in utteranceQueue) {
+                        val chunk = speechEngine.transcribeAndTranslate(utterance) { note ->
+                            _state.update { it.copy(statusNote = note) }
+                        } ?: continue
+
+                        _state.update { it.copy(chunks = it.chunks + chunk) }
+                        dao.insertSegment(
+                            SegmentEntity(
+                                recordingId = sessionId,
+                                timestampMs = chunk.timestampMs,
+                                originalText = chunk.originalText,
+                                translatedText = chunk.translatedText,
+                                detectedLang = chunk.detectedLang
+                            )
+                        )
+                    }
+                }
+
+                val (_, encryptedStream) = cryptoStore.openEncryptedOutput(sessionId)
                 try {
-                    runCaptureLoop(sessionId, startTime, encryptedStream)
+                    runCaptureLoop(sessionId, startTime, encryptedStream, utteranceQueue)
                 } finally {
                     withContext(NonCancellable) {
+                        val elapsed = _state.value.elapsedMs
+                        speechEngine.flushVad(elapsed).forEach { utteranceQueue.trySend(it) }
+                        utteranceQueue.close()
+                        runCatching { sttJob?.join() }
                         runCatching {
                             encryptedStream.flush()
                             encryptedStream.close()
                         }
-                        dao.updateDuration(sessionId, _state.value.elapsedMs)
+                        dao.updateDuration(sessionId, elapsed)
                         inputRouter.releaseRouting()
                     }
                 }
             } catch (e: Exception) {
+                utteranceQueue.close()
                 withContext(NonCancellable) {
                     _state.update { it.copy(statusNote = "Capture error: ${e.message ?: "unknown"}") }
                     stopCapture()
@@ -192,9 +236,10 @@ class CaptureService : Service() {
         val channelMask = AudioFormat.CHANNEL_IN_MONO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
         val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelMask, encoding)
+            .coerceAtLeast(chunkSamples * 2)
 
         val preferredDevice = inputRouter.activateBluetoothRouteIfNeeded()
-        return AudioRecord.Builder()
+        val recorder = AudioRecord.Builder()
             .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
             .setAudioFormat(
                 AudioFormat.Builder()
@@ -210,12 +255,19 @@ class CaptureService : Service() {
                     this.preferredDevice = preferredDevice
                 }
             }
+
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            error("Microphone initialization failed")
+        }
+        return recorder
     }
 
     private suspend fun runCaptureLoop(
         sessionId: String,
         startTime: Long,
-        encryptedOut: OutputStream
+        encryptedOut: OutputStream,
+        utteranceQueue: Channel<PendingUtterance>
     ) {
         val chunkSamples = 512 // Exact 32ms window expected by Silero VAD
         val shortBuffer = ShortArray(chunkSamples)
@@ -287,20 +339,8 @@ class CaptureService : Service() {
                     // Slice array on partial reads so stale trailing samples never reach VAD
                     val vadSamples = if (read == chunkSamples) floatBuffer else floatBuffer.copyOf(read)
 
-                    val isSpeech = speechEngine.feedAudio(vadSamples, elapsed) { chunk ->
-                        _state.update { it.copy(chunks = it.chunks + chunk) }
-                        serviceScope.launch {
-                            dao.insertSegment(
-                                SegmentEntity(
-                                    recordingId = sessionId,
-                                    timestampMs = chunk.timestampMs,
-                                    originalText = chunk.originalText,
-                                    translatedText = chunk.translatedText,
-                                    detectedLang = chunk.detectedLang
-                                )
-                            )
-                        }
-                    }
+                    val (isSpeech, utterances) = speechEngine.acceptAudioForVad(vadSamples, elapsed)
+                    utterances.forEach { utteranceQueue.trySend(it) }
 
                     _state.update {
                         it.copy(
@@ -321,6 +361,7 @@ class CaptureService : Service() {
         recordJob?.cancel()
         releaseFocusAndWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     private fun requestAudioFocus() {
