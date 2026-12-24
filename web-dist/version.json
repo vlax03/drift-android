@@ -1,0 +1,7 @@
+{
+  "versionCode": 10000,
+  "versionName": "1.0.0",
+  "apkUrl": "https://github.com/vlax03/drift-android/releases/download/v1.0.0/drift-v1.0.0-arm64.apk",
+  "sha256": "AUTO_POPULATED_BY_GITHUB_ACTIONS",
+  "notes": "Initial public beta release."
+}

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Drift for Android</title>
+  <style>
+    :root { --bg: #fff; --ink: #0a0a0a; --ice: #dff0ff; --blue: #7cc4fa; --line: #e6e6e6; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--ink); display: grid; place-items: center; min-height: 100svh; padding: 24px; }
+    main { max-width: 400px; width: 100%; text-align: center; }
+    .pill { display: inline-block; background: var(--ice); color: var(--ink); font-size: 12px; font-weight: 600; letter-spacing: 1px; padding: 6px 14px; border-radius: 99px; }
+    h1 { font-size: 36px; letter-spacing: -1px; margin: 18px 0 10px; }
+    p { color: #444; line-height: 1.5; margin: 0 0 28px; font-size: 15px; }
+    a.btn { display: block; background: var(--ink); color: var(--bg); text-decoration: none; padding: 16px 24px; border-radius: 99px; font-weight: 600; font-size: 14px; letter-spacing: 1px; }
+    .meta { margin-top: 14px; font-size: 12px; color: #666; font-family: ui-monospace, monospace; }
+    .steps { margin-top: 32px; padding-top: 20px; border-top: 1px solid var(--line); text-align: left; font-size: 13px; color: #333; }
+    .steps li { margin-bottom: 8px; }
+  </style>
+</head>
+<body>
+  <main>
+    <span class="pill">ANDROID 10+ &middot; 100% LOCAL</span>
+    <h1>Drift</h1>
+    <p>Private, offline audio recording, live transcription, and translation. No accounts, no cloud servers.</p>
+    <a id="dl" class="btn" href="#">DOWNLOAD APK</a>
+    <div id="meta" class="meta">Checking latest release...</div>
+    <ol class="steps">
+      <li>Tap <strong>Download APK</strong> above.</li>
+      <li>Open the downloaded file from your notification bar.</li>
+      <li>If prompted, allow installs from your browser once&mdash;future updates install right inside Drift.</li>
+    </ol>
+  </main>
+  <script>
+    fetch('/version.json', { cache: 'no-store' })
+      .then(r => r.json())
+      .then(v => {
+        document.getElementById('dl').href = v.apkUrl;
+        document.getElementById('meta').textContent = `v${v.versionName} · arm64-v8a`;
+      })
+      .catch(() => {
+        document.getElementById('meta').textContent = 'First release coming soon';
+      });
+  </script>
+</body>
+</html>
