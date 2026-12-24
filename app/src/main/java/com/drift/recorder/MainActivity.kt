@@ -28,7 +28,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -54,7 +57,10 @@ import com.drift.recorder.audio.AudioCuePlayer
 import com.drift.recorder.audio.CaptureService
 import com.drift.recorder.audio.CaptureState
 import com.drift.recorder.audio.EncryptedPcmPlayer
+import com.drift.recorder.data.DeviceConditionChecker
+import com.drift.recorder.data.DeviceConditions
 import com.drift.recorder.data.DriftDatabase
+import com.drift.recorder.data.DriftSettings
 import com.drift.recorder.data.DriftSettingsStore
 import com.drift.recorder.data.RecordingEntity
 import com.drift.recorder.security.CryptoAudioStore
@@ -71,6 +77,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
+
+private data class PendingTranscribePrompt(
+    val recordingId: String?, // null = all pending recordings
+    val title: String,
+    val conditions: DeviceConditions
+)
 
 class MainActivity : ComponentActivity() {
 
@@ -156,6 +168,8 @@ class MainActivity : ComponentActivity() {
         var availableUpdate by remember { mutableStateOf<ReleaseInfo?>(null) }
         var isUpdating by remember { mutableStateOf(false) }
 
+        var transcribePrompt by remember { mutableStateOf<PendingTranscribePrompt?>(null) }
+
         val capture by serviceState.collectAsState()
         val playback by player.state.collectAsState()
         val settings by settingsStore.settings.collectAsState()
@@ -186,6 +200,70 @@ class MainActivity : ComponentActivity() {
         val segments by remember(selectedRecording?.id) {
             selectedRecording?.let { db.dao().observeSegments(it.id) } ?: flowOf(emptyList())
         }.collectAsState(initial = emptyList())
+
+        fun applySettingsUpdate(transform: (DriftSettings) -> DriftSettings) {
+            settingsStore.update(transform)
+            val updated = settingsStore.current
+            CloudSyncWorker.schedule(this@MainActivity, updated)
+            if (updated.transcribeOnlyWhenCharging && pendingChargeCount > 0) {
+                ChargingTranscriptionWorker.scheduleWhenCharging(this@MainActivity, updated)
+            }
+        }
+
+        /**
+         * Starts transcription immediately if device is on power & Wi-Fi (or user already allowed
+         * battery/non-Wi-Fi operation); otherwise presents each individual blocking setting so the
+         * user explicitly enables what's needed before running.
+         */
+        fun requestTranscription(recordingId: String?, title: String) {
+            if (!modelDownloader.areModelsReady()) {
+                activeTab = 0
+                modelStatusText = "Download local English + Diarization models first (~238 MB)."
+                return
+            }
+            val cond = DeviceConditionChecker.check(this@MainActivity)
+            val current = settingsStore.current
+            val needsPowerChoice = !cond.isCharging && current.transcribeOnlyWhenCharging
+            val needsWifiChoice = !cond.isOnWifi && (
+                current.transcribeOnlyOnWifi ||
+                    (current.cloudSyncEnabled && current.syncWifiOnly)
+                )
+            val needsSyncPowerChoice = !cond.isCharging && current.cloudSyncEnabled && current.syncRequireCharging
+            val notConfiguredForAutoPowerWifi = (!current.transcribeOnlyWhenCharging || !current.transcribeOnlyOnWifi) &&
+                (!cond.isCharging || !cond.isOnWifi)
+
+            if (needsPowerChoice || needsWifiChoice || needsSyncPowerChoice || notConfiguredForAutoPowerWifi) {
+                transcribePrompt = PendingTranscribePrompt(
+                    recordingId = recordingId,
+                    title = title,
+                    conditions = cond
+                )
+            } else {
+                if (recordingId != null) {
+                    ChargingTranscriptionWorker.runNowForRecording(this@MainActivity, recordingId)
+                } else {
+                    ChargingTranscriptionWorker.runNow(this@MainActivity)
+                }
+            }
+        }
+
+        transcribePrompt?.let { prompt ->
+            TranscribeRequirementsDialog(
+                prompt = prompt,
+                settings = settings,
+                onUpdateSettings = ::applySettingsUpdate,
+                onDismiss = { transcribePrompt = null },
+                onConfirmStart = {
+                    val recId = prompt.recordingId
+                    transcribePrompt = null
+                    if (recId != null) {
+                        ChargingTranscriptionWorker.runNowForRecording(this@MainActivity, recId)
+                    } else {
+                        ChargingTranscriptionWorker.runNow(this@MainActivity)
+                    }
+                }
+            )
+        }
 
         Column(
             modifier = Modifier
@@ -279,7 +357,11 @@ class MainActivity : ComponentActivity() {
                         onSelectRecording = { rec ->
                             selectedRecordingId = rec.id
                             if (!rec.audioDeleted && cryptoStore.hasAudioFile(rec.id)) {
-                                player.loadAndPlay(rec.id, rec.speechDurationMs.takeIf { it > 0 } ?: rec.durationMs, startMs = 0L)
+                                player.loadAndPlay(
+                                    rec.id,
+                                    rec.speechDurationMs.takeIf { it > 0 } ?: rec.durationMs,
+                                    startMs = 0L
+                                )
                             } else {
                                 player.stop()
                             }
@@ -294,10 +376,19 @@ class MainActivity : ComponentActivity() {
                                 cryptoStore.deleteRecording(rec.id)
                             }
                         },
+                        onDeleteAudioOnly = { rec ->
+                            if (playback.activeRecordingId == rec.id) {
+                                player.stop()
+                            }
+                            lifecycleScope.launch {
+                                val freed = cryptoStore.deleteRecording(rec.id)
+                                db.dao().markAudioDeletedManually(rec.id, freed)
+                            }
+                        },
                         onTogglePlay = { player.togglePlayPause() },
                         onSeek = { ms -> player.seekTo(ms) },
-                        onTranscribeNow = {
-                            ChargingTranscriptionWorker.runNow(this@MainActivity)
+                        onTranscribeRecording = { rec ->
+                            requestTranscription(rec.id, rec.title)
                         },
                         onRenameSpeaker = { recId, oldLabel, newLabel ->
                             lifecycleScope.launch {
@@ -317,16 +408,9 @@ class MainActivity : ComponentActivity() {
                         pendingChargeCount = pendingChargeCount,
                         pendingSyncCount = pendingSyncCount,
                         totalBytesFreed = totalBytesFreed,
-                        onUpdateSettings = { transform ->
-                            settingsStore.update(transform)
-                            val updated = settingsStore.current
-                            CloudSyncWorker.schedule(this@MainActivity, updated)
-                            if (updated.transcribeOnlyWhenCharging && pendingChargeCount > 0) {
-                                ChargingTranscriptionWorker.scheduleWhenCharging(this@MainActivity)
-                            }
-                        },
+                        onUpdateSettings = ::applySettingsUpdate,
                         onTranscribeNow = {
-                            ChargingTranscriptionWorker.runNow(this@MainActivity)
+                            requestTranscription(null, "$pendingChargeCount pending recordings")
                         },
                         onSyncNow = {
                             CloudSyncWorker.syncNow(this@MainActivity, settingsStore.current)
@@ -369,6 +453,154 @@ class MainActivity : ComponentActivity() {
                     onClick = { activeTab = 2 }
                 )
             }
+        }
+    }
+
+    @Composable
+    private fun TranscribeRequirementsDialog(
+        prompt: PendingTranscribePrompt,
+        settings: DriftSettings,
+        onUpdateSettings: ((DriftSettings) -> DriftSettings) -> Unit,
+        onDismiss: () -> Unit,
+        onConfirmStart: () -> Unit
+    ) {
+        val cond = prompt.conditions
+        val powerAllowed = cond.isCharging || !settings.transcribeOnlyWhenCharging
+        val wifiAllowed = cond.isOnWifi || !settings.transcribeOnlyOnWifi
+        val syncPowerOk = !settings.cloudSyncEnabled || cond.isCharging || !settings.syncRequireCharging
+        val syncWifiOk = !settings.cloudSyncEnabled || cond.isOnWifi || !settings.syncWifiOnly
+        val readyToStart = powerAllowed && wifiAllowed && syncPowerOk && syncWifiOk
+
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = DriftColors.CanvasWhite,
+            title = {
+                Text(
+                    text = "Allow settings to transcribe",
+                    color = DriftColors.InkBlack,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Target: ${prompt.title}\nStatus: ${if (cond.isCharging) "Plugged in" else "On battery"} · ${if (cond.isOnWifi) "Wi-Fi connected" else "Not on Wi-Fi"}",
+                        color = DriftColors.BlueInk,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp
+                    )
+                    Text(
+                        text = "Allow each setting below (or plug in & connect to Wi-Fi) to run this transcription now:",
+                        color = DriftColors.InkBlack.copy(alpha = 0.7f),
+                        fontSize = 12.sp,
+                        lineHeight = 16.sp
+                    )
+
+                    if (!cond.isCharging) {
+                        RequirementToggleRow(
+                            title = "Allow local transcription on battery",
+                            subtitle = "Turns off \"Transcribe only when plugged in\"",
+                            allowed = !settings.transcribeOnlyWhenCharging,
+                            onAllowedChange = { allow ->
+                                onUpdateSettings { it.copy(transcribeOnlyWhenCharging = !allow) }
+                            }
+                        )
+                    }
+
+                    if (!cond.isOnWifi) {
+                        RequirementToggleRow(
+                            title = "Allow transcription without Wi-Fi",
+                            subtitle = "Turns off \"Require Wi-Fi for background transcription\"",
+                            allowed = !settings.transcribeOnlyOnWifi,
+                            onAllowedChange = { allow ->
+                                onUpdateSettings { it.copy(transcribeOnlyOnWifi = !allow) }
+                            }
+                        )
+                    }
+
+                    if (settings.cloudSyncEnabled && !cond.isCharging) {
+                        RequirementToggleRow(
+                            title = "Allow Google Workspace sync on battery",
+                            subtitle = "Turns off \"Require power to sync\"",
+                            allowed = !settings.syncRequireCharging,
+                            onAllowedChange = { allow ->
+                                onUpdateSettings { it.copy(syncRequireCharging = !allow) }
+                            }
+                        )
+                    }
+
+                    if (settings.cloudSyncEnabled && !cond.isOnWifi) {
+                        RequirementToggleRow(
+                            title = "Allow cellular / SIM data for sync",
+                            subtitle = "Turns off \"Wi-Fi only\" for Google Workspace sync",
+                            allowed = !settings.syncWifiOnly,
+                            onAllowedChange = { allow ->
+                                onUpdateSettings { it.copy(syncWifiOnly = !allow) }
+                            }
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = readyToStart,
+                    onClick = onConfirmStart
+                ) {
+                    Text(
+                        text = if (readyToStart) "START TRANSCRIPTION" else "ALLOW REQUIRED SETTINGS",
+                        color = if (readyToStart) DriftColors.BlueInk else DriftColors.InkBlack.copy(alpha = 0.35f),
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismiss) {
+                    Text("CANCEL", color = DriftColors.InkBlack)
+                }
+            }
+        )
+    }
+
+    @Composable
+    private fun RequirementToggleRow(
+        title: String,
+        subtitle: String,
+        allowed: Boolean,
+        onAllowedChange: (Boolean) -> Unit
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp)
+            ) {
+                Text(
+                    text = title,
+                    color = DriftColors.InkBlack,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = subtitle,
+                    color = DriftColors.InkBlack.copy(alpha = 0.6f),
+                    fontSize = 11.sp
+                )
+            }
+            Switch(
+                checked = allowed,
+                onCheckedChange = onAllowedChange,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = DriftColors.CanvasWhite,
+                    checkedTrackColor = DriftColors.InkBlack,
+                    uncheckedThumbColor = DriftColors.InkBlack,
+                    uncheckedTrackColor = DriftColors.IceWash
+                )
+            )
         }
     }
 

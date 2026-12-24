@@ -63,7 +63,8 @@ data class SegmentEntity(
     val timestampMs: Long,
     val wallClockMs: Long = 0L,
     val speakerLabel: String = "Speaker 1",
-    val originalText: String
+    val originalText: String,
+    val isOverlapping: Boolean = false
 )
 
 @Dao
@@ -176,11 +177,19 @@ interface DriftDao {
     """)
     suspend fun renameSpeaker(recordingId: String, oldLabel: String, newLabel: String)
 
+    @Query("""
+        UPDATE recordings
+        SET audioDeleted = 1,
+            audioBytesFreed = audioBytesFreed + :freedBytes
+        WHERE id = :id
+    """)
+    suspend fun markAudioDeletedManually(id: String, freedBytes: Long)
+
     @Query("DELETE FROM recordings WHERE id = :id")
     suspend fun deleteRecording(id: String)
 }
 
-@Database(entities = [RecordingEntity::class, SegmentEntity::class], version = 3, exportSchema = false)
+@Database(entities = [RecordingEntity::class, SegmentEntity::class], version = 4, exportSchema = false)
 abstract class DriftDatabase : RoomDatabase() {
     abstract fun dao(): DriftDao
 

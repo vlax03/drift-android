@@ -7,12 +7,12 @@ import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
-import com.k2fsa.sherpa.onnx.SpeakerEmbeddingManager
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.sqrt
 
 data class PendingUtterance(
     val timestampMs: Long,
@@ -24,26 +24,116 @@ data class TranscriptChunk(
     val timestampMs: Long,
     val wallClockMs: Long,
     val speakerLabel: String,
-    val originalText: String
+    val originalText: String,
+    val isOverlapping: Boolean = false
 )
+
+/**
+ * Pure-Kotlin L2-normalized running-centroid speaker tracker for live streaming capture.
+ * Fixes over-splitting (e.g., 2 speakers becoming 5) by:
+ * - Averaging normalized embeddings per speaker cluster over time instead of freezing utterance #1
+ * - Requiring >= 1.5s of audio before creating a new speaker cluster
+ * - Respecting an optional expectedSpeakers cap
+ */
+class LiveSpeakerTracker(
+    private val matchThreshold: Float = 0.40f,
+    private val minSamplesForNewSpeaker: Int = 24_000, // 1.5s at 16 kHz
+    var expectedSpeakers: Int = -1
+) {
+    private data class Cluster(
+        val label: String,
+        var centroid: FloatArray,
+        var count: Int
+    )
+
+    private val clusters = mutableListOf<Cluster>()
+    private var lastLabel: String = "Speaker 1"
+
+    fun reset(expected: Int = expectedSpeakers) {
+        clusters.clear()
+        lastLabel = "Speaker 1"
+        expectedSpeakers = expected
+    }
+
+    fun assign(rawEmbedding: FloatArray, sampleCount: Int): String {
+        val norm = normalize(rawEmbedding) ?: return lastLabel
+
+        if (clusters.isEmpty()) {
+            clusters += Cluster("Speaker 1", norm, 1)
+            lastLabel = "Speaker 1"
+            return lastLabel
+        }
+
+        var bestIdx = -1
+        var bestSim = -1f
+        for (i in clusters.indices) {
+            val sim = dot(clusters[i].centroid, norm)
+            if (sim > bestSim) {
+                bestSim = sim
+                bestIdx = i
+            }
+        }
+
+        val capped = expectedSpeakers > 0 && clusters.size >= expectedSpeakers
+        val tooShortToSpawn = sampleCount < minSamplesForNewSpeaker
+
+        val label = if (bestSim >= matchThreshold || capped || tooShortToSpawn) {
+            val target = clusters[bestIdx]
+            // Only update centroid with reasonably confident or long utterances so crosstalk doesn't drift it
+            if (bestSim >= matchThreshold - 0.05f && sampleCount >= 16_000) {
+                val updated = FloatArray(target.centroid.size) { k ->
+                    (target.centroid[k] * target.count + norm[k]) / (target.count + 1)
+                }
+                normalize(updated)?.let {
+                    target.centroid = it
+                    target.count += 1
+                }
+            }
+            target.label
+        } else {
+            val nextLabel = "Speaker ${clusters.size + 1}"
+            clusters += Cluster(nextLabel, norm, 1)
+            nextLabel
+        }
+
+        lastLabel = label
+        return label
+    }
+
+    fun speakerCount(): Int = clusters.size
+
+    private fun normalize(v: FloatArray): FloatArray? {
+        if (v.isEmpty()) return null
+        var sumSq = 0.0
+        for (x in v) sumSq += x * x
+        val norm = sqrt(sumSq).toFloat()
+        if (norm <= 1e-6f) return null
+        return FloatArray(v.size) { v[it] / norm }
+    }
+
+    private fun dot(a: FloatArray, b: FloatArray): Float {
+        val n = minOf(a.size, b.size)
+        var s = 0f
+        for (i in 0 until n) s += a[i] * b[i]
+        return s
+    }
+}
 
 /**
  * English-only local speech engine built on sherpa-onnx:
  * - Silero VAD (~640 KB, 1 thread): low-power speech detection & silence skipping
  * - Moonshine v2 Base EN quantized (~135 MB, 3 threads): high-accuracy local English STT
- * - NeMo SpeakerNet EN (~23 MB, 2 threads): per-utterance on-device speaker clustering
+ * - 3D-Speaker ERes2Net EN (~26 MB, 2 threads): live centroid speaker tracking
  *
- * VAD can be initialized independently during all-day Charge-Only capture so Moonshine
- * and SpeakerNet consume zero RAM and battery until the phone is plugged in.
+ * Offline / charging transcription and post-live refinement use ConversationDiarizer
+ * (Pyannote Segmentation 3.0 + ERes2Net global clustering + VoxLock overlap isolation).
  */
 class LocalSpeechEngine(private val modelsDir: File) {
 
     private var vad: Vad? = null
     private var recognizer: OfflineRecognizer? = null
     private var speakerExtractor: SpeakerEmbeddingExtractor? = null
-    private var speakerManager: SpeakerEmbeddingManager? = null
-    private var speakerCount: Int = 0
-    private var lastSpeakerLabel: String = "Speaker 1"
+    private val liveSpeakerTracker = LiveSpeakerTracker()
 
     suspend fun initializeVadOnly() = withContext(Dispatchers.Default) {
         if (vad != null) return@withContext
@@ -84,10 +174,10 @@ class LocalSpeechEngine(private val modelsDir: File) {
         }
 
         if (enableSpeakerId && speakerExtractor == null) {
-            val speakerFile = File(modelsDir, "speaker_en.onnx")
+            val speakerFile = File(modelsDir, "speaker_en_eres2net.onnx")
             if (speakerFile.exists() && speakerFile.length() > 0L) {
                 runCatching {
-                    val extractor = SpeakerEmbeddingExtractor(
+                    speakerExtractor = SpeakerEmbeddingExtractor(
                         assetManager = null,
                         config = SpeakerEmbeddingExtractorConfig(
                             model = speakerFile.absolutePath,
@@ -95,29 +185,16 @@ class LocalSpeechEngine(private val modelsDir: File) {
                             provider = "cpu"
                         )
                     )
-                    speakerExtractor = extractor
-                    speakerManager = SpeakerEmbeddingManager(dim = extractor.dim())
-                    speakerCount = 0
-                    lastSpeakerLabel = "Speaker 1"
                 }
             }
         }
     }
 
-    fun resetSessionState() {
+    fun resetSessionState(expectedSpeakers: Int = -1) {
         vad?.reset()
-        speakerExtractor?.let { ext ->
-            speakerManager?.release()
-            speakerManager = SpeakerEmbeddingManager(dim = ext.dim())
-        }
-        speakerCount = 0
-        lastSpeakerLabel = "Speaker 1"
+        liveSpeakerTracker.reset(expectedSpeakers)
     }
 
-    /**
-     * Fast path executed on the capture or batch reader thread.
-     * Returns whether speech is active and any completed utterances.
-     */
     fun acceptAudioForVad(
         samples: FloatArray,
         audioOffsetMs: Long,
@@ -145,7 +222,6 @@ class LocalSpeechEngine(private val modelsDir: File) {
         return isSpeaking to utterances
     }
 
-    /** Flushes any trailing speech buffered inside VAD at end of stream or stop. */
     fun flushVad(audioOffsetMs: Long, wallClockMs: Long): List<PendingUtterance> {
         val activeVad = vad ?: return emptyList()
         activeVad.flush()
@@ -195,46 +271,23 @@ class LocalSpeechEngine(private val modelsDir: File) {
 
     private fun identifySpeaker(samples: FloatArray): String {
         val ext = speakerExtractor ?: return "Speaker 1"
-        val mgr = speakerManager ?: return "Speaker 1"
-
-        // Very short utterances (< 0.75s) carry weak voiceprint signal; inherit recent speaker
-        if (samples.size < 12_000 && speakerCount > 0) {
-            return lastSpeakerLabel
-        }
-
         val stream = ext.createStream()
         val embedding = try {
             stream.acceptWaveform(samples, sampleRate = 16000)
             stream.inputFinished()
-            if (!ext.isReady(stream)) return lastSpeakerLabel
+            if (!ext.isReady(stream)) return "Speaker 1"
             ext.compute(stream)
         } finally {
             stream.release()
         }
-
-        if (embedding.isEmpty()) return lastSpeakerLabel
-
-        val matched = mgr.search(embedding, threshold = 0.52f)
-        val label = if (matched.isNotBlank()) {
-            matched
-        } else {
-            speakerCount += 1
-            val nextLabel = "Speaker $speakerCount"
-            mgr.add(nextLabel, embedding)
-            nextLabel
-        }
-        lastSpeakerLabel = label
-        return label
+        return liveSpeakerTracker.assign(embedding, samples.size)
     }
 
-    /** Frees Moonshine + SpeakerNet RAM after charging batch transcription finishes. */
     fun releaseRecognitionOnly() {
         recognizer?.release()
         speakerExtractor?.release()
-        speakerManager?.release()
         recognizer = null
         speakerExtractor = null
-        speakerManager = null
     }
 
     fun release() {

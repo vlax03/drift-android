@@ -9,13 +9,17 @@ import androidx.core.app.NotificationCompat
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
+import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.drift.recorder.data.DriftDatabase
+import com.drift.recorder.data.DriftSettings
 import com.drift.recorder.data.DriftSettingsStore
+import com.drift.recorder.data.RecordingEntity
 import com.drift.recorder.data.SegmentEntity
 import com.drift.recorder.data.SyncStatus
 import com.drift.recorder.data.TranscriptionStatus
@@ -28,13 +32,16 @@ import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
 
 /**
- * Background worker triggered automatically whenever the phone is plugged in
- * (via WorkManager charging constraint) or manually via "Transcribe Now".
+ * Background transcription worker supporting both:
+ * - Automatic queue execution whenever the phone is plugged in (and optionally on Wi-Fi)
+ * - Individual single-recording transcription triggered from the Library tab
  *
- * Safety guarantees:
- * - Single unique queue + process-wide Mutex prevents loading two Moonshine instances simultaneously.
- * - If unplugged/stopped mid-file, aborts cleanly without validating/deleting partial audio and resets
- *   status to PENDING_CHARGE for automatic retry on next charge.
+ * Uses ConversationDiarizer (Pyannote Segmentation 3.0 + 3D-Speaker ERes2Net EN global clustering +
+ * VoxLock target-speaker voice isolation for overlapping speech + Moonshine v2 Base EN) in
+ * memory-safe 8-minute windows (~300 MB peak RAM).
+ *
+ * Keeps original audio files by default so the user can listen or re-transcribe anytime and
+ * manually delete audio when ready (unless auto-delete is explicitly toggled ON in Settings).
  */
 class ChargingTranscriptionWorker(
     appContext: Context,
@@ -52,19 +59,28 @@ class ChargingTranscriptionWorker(
             return@withLock Result.retry()
         }
 
-        val pending = dao.getPendingTranscriptions()
-        if (pending.isEmpty()) return@withLock Result.success()
+        val targetId = inputData.getString(KEY_RECORDING_ID)
+        val targets: List<RecordingEntity> = if (!targetId.isNullOrBlank()) {
+            listOfNotNull(dao.getRecordingById(targetId))
+        } else {
+            dao.getPendingTranscriptions()
+        }
 
-        val engine = LocalSpeechEngine(downloader.modelsDir)
+        if (targets.isEmpty()) return@withLock Result.success()
+
+        val diarizer = ConversationDiarizer(downloader.modelsDir, applicationContext.cacheDir)
         var currentRecordingId: String? = null
         try {
             runCatching {
-                setForeground(buildForegroundInfo("Preparing local transcription (${pending.size} queued)..."))
+                setForeground(
+                    buildForegroundInfo(
+                        if (targets.size == 1) "Transcribing ${targets[0].title}..."
+                        else "Preparing local transcription (${targets.size} queued)..."
+                    )
+                )
             }
 
-            engine.initializeRecognition(enableSpeakerId = settings.speakerIdEnabled)
-
-            pending.forEachIndexed { idx, rec ->
+            targets.forEachIndexed { idx, rec ->
                 if (isStopped) return@withLock Result.retry()
 
                 if (!cryptoStore.hasAudioFile(rec.id)) {
@@ -83,35 +99,31 @@ class ChargingTranscriptionWorker(
                 dao.updateStatus(rec.id, TranscriptionStatus.TRANSCRIBING)
                 runCatching {
                     setForeground(
-                        buildForegroundInfo("Transcribing ${idx + 1}/${pending.size}: ${rec.title}")
+                        buildForegroundInfo("Diarizing & transcribing ${idx + 1}/${targets.size}: ${rec.title}")
                     )
                 }
 
-                engine.resetSessionState()
                 val timeline = cryptoStore.readTimelineIndex(rec.id)
-                val (completedFully, produced) = transcribeEncryptedFile(
-                    sessionId = rec.id,
-                    createdAtMs = rec.createdAtMs,
+                val (completedFully, produced) = processEncryptedRecordingInWindows(
+                    recording = rec,
                     timeline = timeline,
                     cryptoStore = cryptoStore,
-                    engine = engine,
-                    enableSpeakerId = settings.speakerIdEnabled
+                    diarizer = diarizer,
+                    settings = settings
                 )
 
-                // CRITICAL: Never validate or delete audio if worker stopped (e.g. unplugged) mid-file
+                // CRITICAL: Never save partial results or delete audio if stopped mid-file
                 if (!completedFully || isStopped) {
                     dao.updateStatus(rec.id, TranscriptionStatus.PENDING_CHARGE)
                     currentRecordingId = null
                     return@withLock Result.retry()
                 }
 
-                // Replace any partial segments from an interrupted prior run
                 dao.deleteSegmentsForRecording(rec.id)
                 if (produced.isNotEmpty()) {
                     dao.insertSegments(produced)
                 }
 
-                // Read back directly from SQLite to confirm persistence before validating
                 val persisted = dao.getSegmentsOnce(rec.id)
                 val effectiveSpeechMs = if (rec.speechDurationMs > 0L) rec.speechDurationMs else rec.durationMs
                 val validation = TranscriptValidator.validate(persisted, effectiveSpeechMs)
@@ -122,16 +134,21 @@ class ChargingTranscriptionWorker(
                     } else {
                         0L
                     }
+                    val overlapCount = persisted.count { it.isOverlapping }
+                    val summaryWithOverlap = if (overlapCount > 0) {
+                        "${validation.summary} · $overlapCount overlap${if (overlapCount == 1) "" else "s"} isolated"
+                    } else {
+                        validation.summary
+                    }
                     dao.updateTranscriptionResult(
                         id = rec.id,
                         status = TranscriptionStatus.VERIFIED,
-                        summary = validation.summary,
+                        summary = summaryWithOverlap,
                         audioDeleted = freedBytes > 0L,
                         audioBytesFreed = freedBytes,
                         syncStatus = SyncStatus.PENDING_SYNC
                     )
                 } else {
-                    // Validation failed -> preserve original encrypted audio for safety
                     dao.updateTranscriptionResult(
                         id = rec.id,
                         status = TranscriptionStatus.NEEDS_REVIEW,
@@ -144,7 +161,7 @@ class ChargingTranscriptionWorker(
                 currentRecordingId = null
             }
 
-            if (settings.cloudSyncEnabled && settings.cloudSyncWebhookUrl.isNotBlank()) {
+            if (settings.cloudSyncEnabled && CloudSyncWorker.isValidWebhookUrl(settings.cloudSyncWebhookUrl)) {
                 CloudSyncWorker.schedule(applicationContext, settings)
             }
 
@@ -154,108 +171,89 @@ class ChargingTranscriptionWorker(
                 runCatching { dao.updateStatus(id, TranscriptionStatus.PENDING_CHARGE) }
             }
             return@withLock Result.retry()
-        } finally {
-            engine.release()
         }
     }
 
-    private suspend fun transcribeEncryptedFile(
-        sessionId: String,
-        createdAtMs: Long,
+    /**
+     * Streams decrypted 16 kHz PCM into 8-minute float windows (~30 MB RAM max) and passes
+     * each window through Pyannote 3.0 + ERes2Net + VoxLock + Moonshine v2 Base EN.
+     */
+    private suspend fun processEncryptedRecordingInWindows(
+        recording: RecordingEntity,
         timeline: List<Pair<Long, Long>>,
         cryptoStore: CryptoAudioStore,
-        engine: LocalSpeechEngine,
-        enableSpeakerId: Boolean
+        diarizer: ConversationDiarizer,
+        settings: DriftSettings
     ): Pair<Boolean, List<SegmentEntity>> {
-        val chunkSamples = 512
-        val byteBuf = ByteArray(chunkSamples * 2)
-        val shortBuf = ShortArray(chunkSamples)
-        val floatBuf = FloatArray(chunkSamples)
-        val segments = mutableListOf<SegmentEntity>()
+        val windowMaxSamples = 8 * 60 * 16_000 // 8 minutes per window
+        val readBuf = ByteArray(16_384)
+        val allSegments = mutableListOf<SegmentEntity>()
+        var totalSamplesProcessed = 0L
 
-        var totalSamplesRead = 0L
-
-        cryptoStore.openDecryptedInput(sessionId).use { input ->
-            while (true) {
+        cryptoStore.openDecryptedInput(recording.id).use { input ->
+            var eof = false
+            while (!eof) {
                 if (isStopped) return false to emptyList()
-                val bytesRead = readFully(input, byteBuf)
-                if (bytesRead <= 0) break
-                val samplesRead = bytesRead / 2
-                if (samplesRead <= 0) break
 
-                ByteBuffer.wrap(byteBuf, 0, samplesRead * 2)
-                    .order(ByteOrder.LITTLE_ENDIAN)
-                    .asShortBuffer()
-                    .get(shortBuf, 0, samplesRead)
-
-                for (i in 0 until samplesRead) {
-                    floatBuf[i] = shortBuf[i] / 32768f
-                }
-
-                totalSamplesRead += samplesRead
-                val audioOffsetMs = (totalSamplesRead * 1000L) / 16_000L
-                val wallClockMs = resolveWallClock(audioOffsetMs, createdAtMs, timeline)
-                val slice = if (samplesRead == chunkSamples) floatBuf else floatBuf.copyOf(samplesRead)
-
-                val (_, utterances) = engine.acceptAudioForVad(slice, audioOffsetMs, wallClockMs)
-                for (u in utterances) {
+                val windowList = ArrayList<FloatArray>()
+                var windowSamples = 0
+                while (windowSamples < windowMaxSamples) {
                     if (isStopped) return false to emptyList()
-                    val chunk = engine.transcribeUtterance(u, enableSpeakerId) ?: continue
-                    segments += SegmentEntity(
-                        recordingId = sessionId,
-                        timestampMs = chunk.timestampMs,
-                        wallClockMs = chunk.wallClockMs,
-                        speakerLabel = chunk.speakerLabel,
-                        originalText = chunk.originalText
-                    )
+                    val n = input.read(readBuf)
+                    if (n <= 0) {
+                        eof = true
+                        break
+                    }
+                    val sampleCount = n / 2
+                    if (sampleCount <= 0) continue
+
+                    val shorts = ShortArray(sampleCount)
+                    ByteBuffer.wrap(readBuf, 0, sampleCount * 2)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .asShortBuffer()
+                        .get(shorts)
+
+                    val floats = FloatArray(sampleCount) { i -> shorts[i] / 32768f }
+                    windowList += floats
+                    windowSamples += sampleCount
                 }
+
+                if (windowSamples == 0) break
+
+                val merged = FloatArray(windowSamples)
+                var pos = 0
+                for (chunk in windowList) {
+                    chunk.copyInto(merged, destinationOffset = pos)
+                    pos += chunk.size
+                }
+                windowList.clear()
+
+                val baseOffsetMs = (totalSamplesProcessed * 1000L) / 16_000L
+                val (ok, segs) = diarizer.diarizeAndTranscribe(
+                    sessionId = recording.id,
+                    samples = merged,
+                    baseAudioOffsetMs = baseOffsetMs,
+                    createdAtMs = recording.createdAtMs,
+                    timeline = timeline,
+                    expectedSpeakers = settings.expectedSpeakers,
+                    enableSpeakerId = settings.speakerIdEnabled,
+                    isolateOverlappingSpeech = settings.isolateOverlappingSpeech,
+                    isCancelled = { isStopped }
+                )
+                if (!ok) return false to emptyList()
+                allSegments += segs
+                totalSamplesProcessed += windowSamples
             }
         }
 
-        if (isStopped) return false to emptyList()
-        val finalOffsetMs = (totalSamplesRead * 1000L) / 16_000L
-        val finalWallMs = resolveWallClock(finalOffsetMs, createdAtMs, timeline)
-        for (u in engine.flushVad(finalOffsetMs, finalWallMs)) {
-            if (isStopped) return false to emptyList()
-            val chunk = engine.transcribeUtterance(u, enableSpeakerId) ?: continue
-            segments += SegmentEntity(
-                recordingId = sessionId,
-                timestampMs = chunk.timestampMs,
-                wallClockMs = chunk.wallClockMs,
-                speakerLabel = chunk.speakerLabel,
-                originalText = chunk.originalText
-            )
-        }
-
-        return true to segments
-    }
-
-    private fun resolveWallClock(
-        audioOffsetMs: Long,
-        createdAtMs: Long,
-        timeline: List<Pair<Long, Long>>
-    ): Long {
-        if (timeline.isEmpty()) return createdAtMs + audioOffsetMs
-        val entry = timeline.lastOrNull { it.first <= audioOffsetMs } ?: timeline.first()
-        val delta = (audioOffsetMs - entry.first).coerceAtLeast(0L)
-        return entry.second + delta
-    }
-
-    private fun readFully(input: java.io.InputStream, buffer: ByteArray): Int {
-        var offset = 0
-        while (offset < buffer.size) {
-            val n = input.read(buffer, offset, buffer.size - offset)
-            if (n < 0) break
-            offset += n
-        }
-        return offset
+        return true to allSegments
     }
 
     private fun buildForegroundInfo(status: String): ForegroundInfo {
         val channelId = "drift_transcribe_channel"
         val nm = applicationContext.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(channelId, "Drift Charging Transcription", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(channelId, "Drift Transcription", NotificationManager.IMPORTANCE_LOW)
         )
         val notification = NotificationCompat.Builder(applicationContext, channelId)
             .setContentTitle("Drift Transcription")
@@ -273,18 +271,27 @@ class ChargingTranscriptionWorker(
 
     companion object {
         private const val WORK_QUEUE = "drift_transcribe_queue"
+        const val KEY_RECORDING_ID = "recording_id"
         private val workerMutex = Mutex()
 
-        /**
-         * Automatically invokes transcription in the background whenever the phone is plugged in.
-         */
-        fun scheduleWhenCharging(context: Context) {
-            val constraints = Constraints.Builder()
-                .setRequiresCharging(true)
+        fun buildQueueConstraints(settings: DriftSettings): Constraints =
+            Constraints.Builder()
+                .setRequiresCharging(settings.transcribeOnlyWhenCharging)
+                .setRequiredNetworkType(
+                    if (settings.transcribeOnlyOnWifi) NetworkType.UNMETERED else NetworkType.NOT_REQUIRED
+                )
                 .build()
 
+        /**
+         * Automatically invokes transcription in the background whenever the phone meets
+         * the user's charging (and optional Wi-Fi) requirements.
+         */
+        fun scheduleWhenCharging(
+            context: Context,
+            settings: DriftSettings = DriftSettingsStore(context).current
+        ) {
             val request = OneTimeWorkRequestBuilder<ChargingTranscriptionWorker>()
-                .setConstraints(constraints)
+                .setConstraints(buildQueueConstraints(settings))
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
                 .build()
 
@@ -295,9 +302,24 @@ class ChargingTranscriptionWorker(
             )
         }
 
-        /** Runs pending transcription immediately (for testing or on-demand processing). */
+        /** Runs all pending transcriptions immediately. */
         fun runNow(context: Context) {
             val request = OneTimeWorkRequestBuilder<ChargingTranscriptionWorker>().build()
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                WORK_QUEUE,
+                ExistingWorkPolicy.REPLACE,
+                request
+            )
+        }
+
+        /** Runs diarization + overlap isolation + transcription immediately for one specific recording. */
+        fun runNowForRecording(context: Context, recordingId: String) {
+            val data = Data.Builder()
+                .putString(KEY_RECORDING_ID, recordingId)
+                .build()
+            val request = OneTimeWorkRequestBuilder<ChargingTranscriptionWorker>()
+                .setInputData(data)
+                .build()
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 WORK_QUEUE,
                 ExistingWorkPolicy.REPLACE,

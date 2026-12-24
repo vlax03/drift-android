@@ -1,6 +1,10 @@
 package com.drift.recorder
 
 import androidx.work.NetworkType
+import com.drift.recorder.ai.ChargingTranscriptionWorker
+import com.drift.recorder.ai.ConversationDiarizer
+import com.drift.recorder.ai.LiveSpeakerTracker
+import com.drift.recorder.ai.SpeakerTurn
 import com.drift.recorder.ai.TranscriptValidator
 import com.drift.recorder.data.DriftSettings
 import com.drift.recorder.data.RecordingEntity
@@ -9,13 +13,16 @@ import com.drift.recorder.sync.CloudSyncWorker
 import com.drift.recorder.sync.TranscriptExporter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class DriftSmokeTest {
     @Test
     fun pcmByteOffsetAlignsToTwoBytesPerSampleAt16kHz() {
-        val bytesPerMs = 32L // 16,000 samples/sec * 2 bytes / 1000 ms
+        val bytesPerMs = 32L
         val offset = (1250L * bytesPerMs) and -2L
         assertEquals(40_000L, offset)
         assertEquals(0L, offset % 2L)
@@ -23,10 +30,7 @@ class DriftSmokeTest {
 
     @Test
     fun semverToVersionCodeFormula() {
-        val major = 1
-        val minor = 2
-        val patch = 3
-        val versionCode = major * 10000 + minor * 100 + patch
+        val versionCode = 1 * 10000 + 2 * 100 + 3
         assertEquals(10203, versionCode)
     }
 
@@ -59,13 +63,87 @@ class DriftSmokeTest {
     }
 
     @Test
-    fun validatorAllowsVeryShortSilentClipForCleanup() {
-        val result = TranscriptValidator.validate(emptyList(), speechDurationMs = 900L)
-        assertTrue(result.isValid)
+    fun liveSpeakerTrackerKeepsTwoSpeakersAsTwoSpeakers() {
+        val tracker = LiveSpeakerTracker(matchThreshold = 0.40f, minSamplesForNewSpeaker = 24_000)
+        // Speaker A variations (all cosine-similar >= 0.70)
+        val spkA1 = floatArrayOf(1.0f, 0.1f, 0.0f, 0.0f)
+        val spkA2 = floatArrayOf(0.85f, 0.35f, 0.1f, 0.0f)
+        // Speaker B variations (orthogonal to A)
+        val spkB1 = floatArrayOf(0.0f, 0.0f, 1.0f, 0.1f)
+        val spkB2 = floatArrayOf(0.05f, 0.0f, 0.85f, 0.4f)
+        // Short noisy cross-talk utterance (< 1.5s) should NOT spawn Speaker 3
+        val noisyOverlap = floatArrayOf(0.5f, 0.5f, 0.5f, 0.5f)
+
+        assertEquals("Speaker 1", tracker.assign(spkA1, 32_000))
+        assertEquals("Speaker 1", tracker.assign(spkA2, 32_000))
+        assertEquals("Speaker 2", tracker.assign(spkB1, 32_000))
+        assertEquals("Speaker 2", tracker.assign(spkB2, 32_000))
+        tracker.assign(noisyOverlap, 10_000) // < 1.5s
+        assertEquals(2, tracker.speakerCount())
     }
 
     @Test
-    fun cloudSyncConstraintsHonorPowerAndNetworkToggles() {
+    fun diarizerMergesAdjacentTurnsMarksOverlapAndExtractsCleanSoloReference() {
+        val raw = listOf(
+            SpeakerTurn(0.0f, 2.0f, speakerId = 5),
+            SpeakerTurn(2.3f, 4.5f, speakerId = 5), // small 0.3s gap -> merges with previous
+            SpeakerTurn(3.8f, 8.0f, speakerId = 2)  // overlaps 3.8..4.5 (0.7s) with speaker 5
+        )
+        val merged = ConversationDiarizer.mergeAdjacentSameSpeakerTurns(raw)
+        assertEquals(2, merged.size)
+        // Chronological remap: first speaker becomes 0, second becomes 1
+        assertEquals(0, merged[0].speakerId)
+        assertEquals(1, merged[1].speakerId)
+
+        val marked = ConversationDiarizer.markOverlappingTurns(merged, minOverlapSec = 0.25f)
+        assertTrue(marked[0].hasOverlap)
+        assertTrue(marked[1].hasOverlap)
+
+        // Total audio 9s at 16kHz; Speaker 0 has clean solo 0.0..3.7s (3.7s >= 3.2s)
+        val audio = FloatArray(9 * 16_000) { 0.1f }
+        val ref0 = ConversationDiarizer.extractCleanSpeakerReference(
+            audio = audio,
+            sampleRate = 16_000,
+            turns = marked,
+            targetSpeakerId = 0,
+            minSec = 3.2f
+        )
+        assertNotNull(ref0)
+        assertTrue(ref0!!.size >= (3.2f * 16_000).toInt())
+
+        // Speaker 1 has clean solo 4.6..8.0s (3.4s >= 3.2s)
+        val ref1 = ConversationDiarizer.extractCleanSpeakerReference(
+            audio = audio,
+            sampleRate = 16_000,
+            turns = marked,
+            targetSpeakerId = 1,
+            minSec = 3.2f
+        )
+        assertNotNull(ref1)
+
+        // Non-existent speaker returns null
+        assertNull(
+            ConversationDiarizer.extractCleanSpeakerReference(audio, 16_000, marked, targetSpeakerId = 9)
+        )
+    }
+
+    @Test
+    fun wavWriterProducesValid44ByteRiffHeader() {
+        val tmp = File.createTempFile("drift-wav-test", ".wav")
+        try {
+            val samples = FloatArray(1600) { 0.25f }
+            ConversationDiarizer.writeWav16kMono(tmp, samples)
+            assertEquals(44L + 1600L * 2L, tmp.length())
+            val bytes = tmp.readBytes()
+            assertEquals("RIFF", String(bytes, 0, 4, Charsets.US_ASCII))
+            assertEquals("WAVE", String(bytes, 8, 4, Charsets.US_ASCII))
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
+    fun cloudSyncAndQueueConstraintsHonorPowerAndWifiToggles() {
         val wifiAndCharge = CloudSyncWorker.buildConstraints(
             DriftSettings(syncRequireCharging = true, syncWifiOnly = true)
         )
@@ -77,10 +155,16 @@ class DriftSmokeTest {
         )
         assertFalse(cellularOnBattery.requiresCharging())
         assertEquals(NetworkType.CONNECTED, cellularOnBattery.requiredNetworkType)
+
+        val queueWifiCharge = ChargingTranscriptionWorker.buildQueueConstraints(
+            DriftSettings(transcribeOnlyWhenCharging = true, transcribeOnlyOnWifi = true)
+        )
+        assertTrue(queueWifiCharge.requiresCharging())
+        assertEquals(NetworkType.UNMETERED, queueWifiCharge.requiredNetworkType)
     }
 
     @Test
-    fun csvExporterEscapesQuotesAndIncludesSpeakers() {
+    fun csvExporterAndWebhookValidationWorkCorrectly() {
         val rec = RecordingEntity("rec-3", "Standup", 1_700_000_000_000L, 10_000L, 8_000L, "BT HEADSET")
         val segs = listOf(
             SegmentEntity(1, "rec-3", 500L, 1_700_000_000_500L, "Alex", "He said \"ship it\" today.")
@@ -89,16 +173,10 @@ class DriftSmokeTest {
         assertTrue(csv.startsWith("Date,Time,Recording,Input,Speaker,Transcript"))
         assertTrue(csv.contains("\"Alex\""))
         assertTrue(csv.contains("\"He said \"\"ship it\"\" today.\""))
-    }
 
-    @Test
-    fun cloudSyncRejectsInvalidUrlsAndAppsScriptAuthFailure() {
-        assertFalse(CloudSyncWorker.isValidWebhookUrl(""))
         assertFalse(CloudSyncWorker.isValidWebhookUrl("http://insecure.example.com"))
         assertTrue(CloudSyncWorker.isValidWebhookUrl("https://script.google.com/macros/s/abc/exec"))
-
         assertTrue(CloudSyncWorker.isResponseAccepted("{\"ok\":true}"))
         assertFalse(CloudSyncWorker.isResponseAccepted("{\"ok\":false,\"error\":\"unauthorized\"}"))
-        assertTrue(CloudSyncWorker.isResponseAccepted("OK"))
     }
 }

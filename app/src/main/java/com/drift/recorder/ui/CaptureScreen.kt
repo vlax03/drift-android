@@ -190,7 +190,7 @@ fun CaptureScreen(
                 Column(modifier = Modifier.padding(14.dp)) {
                     Text(
                         text = modelStatusText
-                            ?: "Download local English AI + Speaker ID models once (~159 MB) for offline transcription.",
+                            ?: "Download local English + Pyannote Speaker ID + VoxLock overlap models once (~238 MB).",
                         color = DriftColors.InkBlack,
                         fontSize = 13.sp,
                         lineHeight = 18.sp

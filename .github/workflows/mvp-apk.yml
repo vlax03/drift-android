@@ -31,29 +31,31 @@ jobs:
       - name: Package MVP APK & checksum
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.2.0-mvp-debug.apk
-          (cd dist && sha256sum drift-v0.2.0-mvp-debug.apk > SHA256SUMS.txt)
+          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.3.0-mvp-debug.apk
+          (cd dist && sha256sum drift-v0.3.0-mvp-debug.apk > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
-      - name: Publish v0.2.0-mvp Pre-release
+      - name: Publish v0.3.0-mvp Pre-release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v0.2.0-mvp
-          name: Drift v0.2.0-mvp (All-Day English + Speaker ID + Charging & Cloud Sync)
+          tag_name: v0.3.0-mvp
+          name: Drift v0.3.0-mvp (Pyannote 3.0 + VoxLock Overlap Isolation + Per-File Transcribe)
           prerelease: true
           body: |
             Installable debug APK for Android 10+ (`arm64-v8a`), English-only & local-first:
 
-            ### What's New in v0.2.0-mvp
-            - **High-Accuracy Local English + Speaker ID:** Upgraded to **Moonshine v2 Base EN (quantized)** + **NeMo SpeakerNet EN** (`Speaker 1`, `Speaker 2`, ... with tap-to-rename in Library). ML Kit removed for a leaner, 100% offline-capable app.
-            - **All-Day Battery & Storage Mode (ON by default):**
-              - **Transcribe only when plugged in:** Captures all day using only tiny 640 KB Silero VAD (silence trimmed with 480 ms pre-roll) and automatically runs full transcription + speaker ID in the background whenever the phone is plugged in (plus a manual **Transcribe Now** button for testing).
-              - **Fast Validator + Safe Audio Deletion:** Verifies SQLite persistence, word coverage, and hallucination loops before safely deleting the encrypted audio file to reclaim space (keeps audio intact for review if validation fails).
-            - **Bluetooth / Wired Headphone Action Button + Ding / Dong Cues:** Single press on your headset button pauses (**Dong**) or resumes (**Ding**) capture cleanly; includes a **Test Ding / Dong** button in Settings.
-            - **Google Workspace / Sheets Sync & Export:**
-              - Toggle **Power requirement** (plugged in + internet vs battery + internet).
-              - Toggle **Wi-Fi only vs Cellular / SIM data**.
-              - One-tap **Share Text** and **Export CSV** in Library; see `docs/GOOGLE_SHEETS_SYNC.md` for the 60-second `$0` Google Apps Script ledger setup.
+            ### What's Fixed & New in v0.3.0-mvp
+            - **Fixed Over-Splitting (2 speakers becoming 5):**
+              - Replaced greedy per-utterance matching with **Pyannote Segmentation 3.0** (`ExcludeOverlap`) + **3D-Speaker ERes2Net EN** + global complete-linkage `FastClustering` (`threshold = 0.68f`).
+              - Added **Expected Speakers** selector (`AUTO`, `2`, `3`, `4`) in Settings so 1-on-1 conversations lock cleanly to 2 speakers.
+              - Upgraded Live Mode to an L2-normalized running-centroid speaker tracker.
+            - **Fixed Overlapping Speech Accuracy (VoxLock Target-Speaker Voice Isolation):**
+              - Extracts clean solo voice references per speaker and uses **VoxLock INT8** to physically isolate each speaker's voice during overlapping cross-talk before Moonshine v2 Base EN transcribes each turn.
+              - Runs models sequentially (~300 MB peak RAM, well inside 1 GB).
+            - **Manual Audio Retention & Per-File Transcription in Library:**
+              - Audio files are now **kept by default** until you manually tap **DELETE AUDIO** (keeps transcript) or delete the recording.
+              - Tap **TRANSCRIBE FILE** / **RE-TRANSCRIBE** (or the waveform icon) on any individual recording in the **LIBRARY** tab.
+              - If not connected to power and/or Wi-Fi, Drift presents a checklist with **each individual setting** to allow before starting the task.
           files: |
-            dist/drift-v0.2.0-mvp-debug.apk
+            dist/drift-v0.3.0-mvp-debug.apk
             dist/SHA256SUMS.txt

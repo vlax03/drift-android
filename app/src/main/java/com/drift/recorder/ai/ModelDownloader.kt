@@ -16,33 +16,48 @@ data class ModelAsset(
 
 class ModelDownloader(context: Context) {
 
-    val modelsDir = File(context.filesDir, "models_v2").apply { mkdirs() }
+    val modelsDir = File(context.filesDir, "models_v3").apply { mkdirs() }
 
     val requiredAssets = listOf(
         ModelAsset(
             relativePath = "silero_vad.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v2/silero_vad.onnx",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/silero_vad.onnx",
             expectedSha256 = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
         ),
         ModelAsset(
             relativePath = "moonshine/encoder_model.ort",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v2/encoder_model.ort",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/encoder_model.ort",
             expectedSha256 = "7c66495948d0d08ec1af454cd4b5514862ae6511e94712a60e6d83eaec8dc8cf"
         ),
         ModelAsset(
             relativePath = "moonshine/decoder_model_merged.ort",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v2/decoder_model_merged.ort",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/decoder_model_merged.ort",
             expectedSha256 = "d9d7b333af34bc552580576ddcf248a1c6c839e0d3b43b09afb9376ed009899d"
         ),
         ModelAsset(
             relativePath = "moonshine/tokens.txt",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v2/tokens.txt",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/tokens.txt",
             expectedSha256 = "2870d843e14c1e187bf1913a521562a63b53933814bd7f2145120468f494a049"
         ),
         ModelAsset(
-            relativePath = "speaker_en.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v2/speaker_en.onnx",
-            expectedSha256 = "d204dc8aac0014b8543f05fc8e310510c7022bc65b6452c203ec205ef7a66b23"
+            relativePath = "pyannote_segmentation.int8.onnx",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/pyannote_segmentation.int8.onnx",
+            expectedSha256 = "d582f4b4c6b48205de7e0643c57df0df5615a3c176189be3fc461e9d18827b5d"
+        ),
+        ModelAsset(
+            relativePath = "speaker_en_eres2net.onnx",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/speaker_en_eres2net.onnx",
+            expectedSha256 = "c4947caf150b8502fdd75bbe4089b971ab1ec42e90ee3ba547faca2cde44d9ee"
+        ),
+        ModelAsset(
+            relativePath = "voxlock/enroll.onnx",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/enroll.onnx",
+            expectedSha256 = "5d06048c156bb8cd422d29848e6d38fb26a7b39f6f7fd92eccf2a6ed1ce003c6"
+        ),
+        ModelAsset(
+            relativePath = "voxlock/chunk_int8.onnx",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/chunk_int8.onnx",
+            expectedSha256 = "df61a9d0062b0adbcf1182302b1eb8b815f15ac47ea4923e8e164c1aff64121d"
         )
     )
 
@@ -123,10 +138,12 @@ class ModelDownloader(context: Context) {
             }
         }
 
-        // Remove legacy v0.1 models directory (~120 MB) if upgrading from an earlier build
-        val legacyDir = File(modelsDir.parentFile, "models")
-        if (legacyDir.exists() && legacyDir.isDirectory) {
-            runCatching { legacyDir.deleteRecursively() }
+        // Reclaim storage from legacy v0.1 / v0.2 model directories on upgrade
+        listOf("models", "models_v2").forEach { legacy ->
+            val legacyDir = File(modelsDir.parentFile, legacy)
+            if (legacyDir.exists() && legacyDir.isDirectory) {
+                runCatching { legacyDir.deleteRecursively() }
+            }
         }
     }
 }

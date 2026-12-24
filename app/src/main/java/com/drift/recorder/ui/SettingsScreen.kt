@@ -2,6 +2,7 @@ package com.drift.recorder.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
@@ -83,14 +85,21 @@ fun SettingsScreen(
 
         SettingToggleRow(
             title = "Transcribe only when plugged in",
-            subtitle = "Records with tiny 640 KB VAD all day, then automatically runs Moonshine v2 Base EN + Speaker ID in the background whenever connected to power.",
+            subtitle = "Records with tiny 640 KB VAD all day, then automatically runs Pyannote 3.0 + Moonshine v2 Base EN when connected to power.",
             checked = settings.transcribeOnlyWhenCharging,
             onCheckedChange = { v -> onUpdateSettings { it.copy(transcribeOnlyWhenCharging = v) } }
         )
 
         SettingToggleRow(
+            title = "Require Wi-Fi for background transcription",
+            subtitle = "Wait for Wi-Fi alongside power before kicking off background transcription & optional cloud sync.",
+            checked = settings.transcribeOnlyOnWifi,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(transcribeOnlyOnWifi = v) } }
+        )
+
+        SettingToggleRow(
             title = "Auto-delete audio after validation",
-            subtitle = "Runs a fast integrity & hallucination check on saved SQLite text before safely deleting the encrypted audio file.",
+            subtitle = "OFF (default): Keeps audio files until you manually delete them in Library so you can listen or re-transcribe anytime.",
             checked = settings.autoDeleteAudioAfterValidation,
             onCheckedChange = { v -> onUpdateSettings { it.copy(autoDeleteAudioAfterValidation = v) } }
         )
@@ -102,12 +111,61 @@ fun SettingsScreen(
             onCheckedChange = { v -> onUpdateSettings { it.copy(trimSilenceDuringCapture = v) } }
         )
 
+        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp)
+        SectionHeader("SPEAKER DIARIZATION & OVERLAP ISOLATION")
+
         SettingToggleRow(
-            title = "Identify speakers (Speaker 1, 2...)",
-            subtitle = "Uses local NeMo SpeakerNet EN voiceprints to separate contributors in conversation.",
+            title = "Identify speakers (Pyannote 3.0 + ERes2Net)",
+            subtitle = "Separates speakers globally across the conversation and excludes overlapped frames from voiceprints.",
             checked = settings.speakerIdEnabled,
             onCheckedChange = { v -> onUpdateSettings { it.copy(speakerIdEnabled = v) } }
         )
+
+        SettingToggleRow(
+            title = "Isolate overlapping speech (VoxLock)",
+            subtitle = "When people talk over each other, isolates each speaker's voice separately before transcription for much higher accuracy.",
+            checked = settings.isolateOverlappingSpeech,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(isolateOverlappingSpeech = v) } }
+        )
+
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "Expected speakers in conversation",
+                color = DriftColors.InkBlack,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "Choose 2 for 1-on-1 conversations, or AUTO to detect speaker count automatically.",
+                color = DriftColors.InkBlack.copy(alpha = 0.6f),
+                fontSize = 12.sp
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                listOf(-1 to "AUTO", 2 to "2", 3 to "3", 4 to "4").forEach { (value, label) ->
+                    val selected = settings.expectedSpeakers == value
+                    Surface(
+                        color = if (selected) DriftColors.InkBlack else DriftColors.IceWash,
+                        shape = CircleShape,
+                        modifier = Modifier.clickable {
+                            onUpdateSettings { it.copy(expectedSpeakers = value) }
+                        }
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (selected) DriftColors.CanvasWhite else DriftColors.BlueInk,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
+        }
 
         if (pendingChargeCount > 0) {
             OutlinedButton(

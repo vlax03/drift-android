@@ -344,13 +344,13 @@ class CaptureService : Service() {
                 if (chargeOnly) {
                     // All-day mode: load ONLY 640 KB Silero VAD; keep Moonshine + SpeakerNet unloaded!
                     speechEngine.initializeVadOnly()
-                    speechEngine.resetSessionState()
+                    speechEngine.resetSessionState(currentSettings.expectedSpeakers)
                     _state.update {
                         it.copy(statusNote = "Recording · press headphone button to pause (transcribes on charge)")
                     }
                 } else {
                     speechEngine.initializeRecognition(enableSpeakerId = currentSettings.speakerIdEnabled)
-                    speechEngine.resetSessionState()
+                    speechEngine.resetSessionState(currentSettings.expectedSpeakers)
                     _state.update {
                         it.copy(statusNote = "Live English + Speaker ID · press headphone button to pause")
                     }
@@ -369,7 +369,8 @@ class CaptureService : Service() {
                                     timestampMs = chunk.timestampMs,
                                     wallClockMs = chunk.wallClockMs,
                                     speakerLabel = chunk.speakerLabel,
-                                    originalText = chunk.originalText
+                                    originalText = chunk.originalText,
+                                    isOverlapping = chunk.isOverlapping
                                 )
                             )
                         }
@@ -410,7 +411,7 @@ class CaptureService : Service() {
                                 speechDurationMs = speechSavedMs,
                                 status = TranscriptionStatus.PENDING_CHARGE
                             )
-                            ChargingTranscriptionWorker.scheduleWhenCharging(applicationContext)
+                            ChargingTranscriptionWorker.scheduleWhenCharging(applicationContext, settingsStore.current)
                             _state.update {
                                 it.copy(statusNote = "Saved · will transcribe automatically when plugged in")
                             }
@@ -421,8 +422,10 @@ class CaptureService : Service() {
                                 speechDurationMs = speechSavedMs,
                                 status = TranscriptionStatus.TRANSCRIBING
                             )
-                            validateAndCleanLiveSession(sessionId, speechSavedMs, totalElapsed)
                             speechEngine.releaseRecognitionOnly()
+                            validateAndCleanLiveSession(sessionId, speechSavedMs, totalElapsed)
+                            // If Speaker ID is enabled and audio was kept, offer global Pyannote + VoxLock
+                            // refinement automatically when plugged in or via Library -> Re-transcribe.
                         }
                     }
                 }

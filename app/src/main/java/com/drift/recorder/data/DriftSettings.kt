@@ -7,10 +7,15 @@ import kotlinx.coroutines.flow.asStateFlow
 
 data class DriftSettings(
     val transcribeOnlyWhenCharging: Boolean = true,
-    val autoDeleteAudioAfterValidation: Boolean = true,
+    val transcribeOnlyOnWifi: Boolean = false,
+    /** Default OFF: keep original audio files until the user manually deletes them in Library. */
+    val autoDeleteAudioAfterValidation: Boolean = false,
     val trimSilenceDuringCapture: Boolean = true,
     val audioCuesEnabled: Boolean = true,
     val speakerIdEnabled: Boolean = true,
+    val isolateOverlappingSpeech: Boolean = true,
+    /** -1 = Auto-detect speaker count; 2/3/4 = hint exact speaker count to clustering. */
+    val expectedSpeakers: Int = -1,
     val cloudSyncEnabled: Boolean = false,
     val cloudSyncWebhookUrl: String = "",
     val cloudSyncSecret: String = "",
@@ -32,10 +37,13 @@ class DriftSettingsStore(context: Context) {
 
     private fun readSettings(): DriftSettings = DriftSettings(
         transcribeOnlyWhenCharging = prefs.getBoolean(KEY_CHARGING_ONLY, true),
-        autoDeleteAudioAfterValidation = prefs.getBoolean(KEY_AUTO_DELETE, true),
+        transcribeOnlyOnWifi = prefs.getBoolean(KEY_TRANSCRIBE_WIFI_ONLY, false),
+        autoDeleteAudioAfterValidation = prefs.getBoolean(KEY_AUTO_DELETE, false),
         trimSilenceDuringCapture = prefs.getBoolean(KEY_TRIM_SILENCE, true),
         audioCuesEnabled = prefs.getBoolean(KEY_AUDIO_CUES, true),
         speakerIdEnabled = prefs.getBoolean(KEY_SPEAKER_ID, true),
+        isolateOverlappingSpeech = prefs.getBoolean(KEY_ISOLATE_OVERLAP, true),
+        expectedSpeakers = prefs.getInt(KEY_EXPECTED_SPEAKERS, -1),
         cloudSyncEnabled = prefs.getBoolean(KEY_CLOUD_SYNC_ENABLED, false),
         cloudSyncWebhookUrl = prefs.getString(KEY_CLOUD_WEBHOOK_URL, "") ?: "",
         cloudSyncSecret = prefs.getString(KEY_CLOUD_SECRET, "") ?: "",
@@ -47,10 +55,13 @@ class DriftSettingsStore(context: Context) {
         val next = transform(_settings.value)
         prefs.edit()
             .putBoolean(KEY_CHARGING_ONLY, next.transcribeOnlyWhenCharging)
+            .putBoolean(KEY_TRANSCRIBE_WIFI_ONLY, next.transcribeOnlyOnWifi)
             .putBoolean(KEY_AUTO_DELETE, next.autoDeleteAudioAfterValidation)
             .putBoolean(KEY_TRIM_SILENCE, next.trimSilenceDuringCapture)
             .putBoolean(KEY_AUDIO_CUES, next.audioCuesEnabled)
             .putBoolean(KEY_SPEAKER_ID, next.speakerIdEnabled)
+            .putBoolean(KEY_ISOLATE_OVERLAP, next.isolateOverlappingSpeech)
+            .putInt(KEY_EXPECTED_SPEAKERS, next.expectedSpeakers)
             .putBoolean(KEY_CLOUD_SYNC_ENABLED, next.cloudSyncEnabled)
             .putString(KEY_CLOUD_WEBHOOK_URL, next.cloudSyncWebhookUrl.trim())
             .putString(KEY_CLOUD_SECRET, next.cloudSyncSecret.trim())
@@ -62,10 +73,13 @@ class DriftSettingsStore(context: Context) {
 
     companion object {
         private const val KEY_CHARGING_ONLY = "transcribe_only_when_charging"
+        private const val KEY_TRANSCRIBE_WIFI_ONLY = "transcribe_only_on_wifi"
         private const val KEY_AUTO_DELETE = "auto_delete_audio_after_validation"
         private const val KEY_TRIM_SILENCE = "trim_silence_during_capture"
         private const val KEY_AUDIO_CUES = "audio_cues_enabled"
         private const val KEY_SPEAKER_ID = "speaker_id_enabled"
+        private const val KEY_ISOLATE_OVERLAP = "isolate_overlapping_speech"
+        private const val KEY_EXPECTED_SPEAKERS = "expected_speakers"
         private const val KEY_CLOUD_SYNC_ENABLED = "cloud_sync_enabled"
         private const val KEY_CLOUD_WEBHOOK_URL = "cloud_sync_webhook_url"
         private const val KEY_CLOUD_SECRET = "cloud_sync_secret"

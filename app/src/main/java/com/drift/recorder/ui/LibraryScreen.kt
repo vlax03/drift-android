@@ -1,5 +1,6 @@
 package com.drift.recorder.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -23,6 +24,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -31,9 +33,12 @@ import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -74,9 +79,10 @@ fun LibraryScreen(
     onSearchChange: (String) -> Unit,
     onSelectRecording: (RecordingEntity) -> Unit,
     onDeleteRecording: (RecordingEntity) -> Unit,
+    onDeleteAudioOnly: (RecordingEntity) -> Unit,
     onTogglePlay: () -> Unit,
     onSeek: (Long) -> Unit,
-    onTranscribeNow: () -> Unit,
+    onTranscribeRecording: (RecordingEntity) -> Unit,
     onRenameSpeaker: (recordingId: String, oldLabel: String, newLabel: String) -> Unit,
     onShareText: (RecordingEntity, List<SegmentEntity>) -> Unit,
     onExportCsv: (RecordingEntity, List<SegmentEntity>) -> Unit
@@ -84,6 +90,7 @@ fun LibraryScreen(
     var showSearch by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var renameInput by remember { mutableStateOf("") }
+    var confirmAudioDelete by remember { mutableStateOf<RecordingEntity?>(null) }
 
     renameTarget?.let { (recordingId, oldLabel) ->
         AlertDialog(
@@ -121,6 +128,44 @@ fun LibraryScreen(
             dismissButton = {
                 TextButton(onClick = { renameTarget = null }) {
                     Text("CANCEL", color = DriftColors.InkBlack)
+                }
+            }
+        )
+    }
+
+    confirmAudioDelete?.let { rec ->
+        AlertDialog(
+            onDismissRequest = { confirmAudioDelete = null },
+            containerColor = DriftColors.CanvasWhite,
+            title = {
+                Text(
+                    text = "Delete audio file only?",
+                    color = DriftColors.InkBlack,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                Text(
+                    text = "This removes the encrypted audio for \"${rec.title}\" to free storage while keeping the full searchable transcript.",
+                    color = DriftColors.InkBlack.copy(alpha = 0.75f),
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteAudioOnly(rec)
+                        confirmAudioDelete = null
+                    }
+                ) {
+                    Text("DELETE AUDIO", color = DriftColors.BlueInk, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmAudioDelete = null }) {
+                    Text("KEEP AUDIO", color = DriftColors.InkBlack)
                 }
             }
         )
@@ -170,7 +215,7 @@ fun LibraryScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(0.40f)
+                .weight(0.38f)
         ) {
             items(recordings, key = { it.id }) { item ->
                 val isSelected = selectedRecording?.id == item.id
@@ -178,7 +223,7 @@ fun LibraryScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { onSelectRecording(item) }
-                        .padding(vertical = 12.dp),
+                        .padding(vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (isSelected) {
@@ -218,20 +263,35 @@ fun LibraryScreen(
                             }
                         }
                     }
+
+                    if (!item.audioDeleted && item.transcriptionStatus != TranscriptionStatus.TRANSCRIBING) {
+                        IconButton(
+                            onClick = { onTranscribeRecording(item) },
+                            modifier = Modifier.size(30.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.GraphicEq,
+                                contentDescription = "Transcribe this recording",
+                                tint = DriftColors.BlueInk,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
                     Text(
                         text = formatMs(item.durationMs),
                         color = DriftColors.InkBlack.copy(alpha = 0.65f),
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 13.sp
+                        fontSize = 12.sp
                     )
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(4.dp))
                     IconButton(
                         onClick = { onDeleteRecording(item) },
                         modifier = Modifier.size(28.dp)
                     ) {
                         Icon(
                             Icons.Default.DeleteOutline,
-                            contentDescription = "Delete",
+                            contentDescription = "Delete recording",
                             tint = DriftColors.InkBlack.copy(alpha = 0.45f),
                             modifier = Modifier.size(18.dp)
                         )
@@ -247,11 +307,11 @@ fun LibraryScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.60f),
+                    .weight(0.62f),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "Select a recording to review, rename speakers, or export",
+                    text = "Select a recording to play, transcribe, rename speakers, or export",
                     color = DriftColors.InkBlack.copy(alpha = 0.5f),
                     fontSize = 13.sp
                 )
@@ -260,7 +320,7 @@ fun LibraryScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.60f)
+                    .weight(0.62f)
                     .padding(top = 12.dp)
             ) {
                 Row(
@@ -300,7 +360,7 @@ fun LibraryScreen(
                 }
 
                 if (!selectedRecording.audioDeleted) {
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(6.dp))
                     MinimalWaveformScrubber(
                         progress = if (playback.durationMs > 0) {
                             (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f)
@@ -309,28 +369,13 @@ fun LibraryScreen(
                         onScrubFraction = { frac -> onSeek((frac * playback.durationMs).toLong()) },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(40.dp)
+                            .height(36.dp)
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (selectedRecording.transcriptionStatus == TranscriptionStatus.PENDING_CHARGE ||
-                            selectedRecording.transcriptionStatus == TranscriptionStatus.NEEDS_REVIEW
-                        ) {
-                            TextButton(onClick = onTranscribeNow) {
-                                Text(
-                                    text = "TRANSCRIBE NOW",
-                                    color = DriftColors.BlueInk,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        } else {
-                            Spacer(Modifier.width(1.dp))
-                        }
-
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             IconButton(
                                 onClick = { onSeek((playback.positionMs - 10_000L).coerceAtLeast(0L)) },
@@ -340,7 +385,7 @@ fun LibraryScreen(
                             }
                             IconButton(
                                 onClick = onTogglePlay,
-                                modifier = Modifier.size(36.dp)
+                                modifier = Modifier.size(34.dp)
                             ) {
                                 Icon(
                                     imageVector = if (playback.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
@@ -363,16 +408,64 @@ fun LibraryScreen(
                             fontSize = 11.sp
                         )
                     }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val isBusy = selectedRecording.transcriptionStatus == TranscriptionStatus.TRANSCRIBING
+                        Button(
+                            onClick = { onTranscribeRecording(selectedRecording) },
+                            enabled = !isBusy,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = DriftColors.InkBlack,
+                                contentColor = DriftColors.CanvasWhite
+                            ),
+                            shape = RoundedCornerShape(20.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(38.dp)
+                        ) {
+                            Text(
+                                text = when {
+                                    isBusy -> "TRANSCRIBING..."
+                                    segments.isNotEmpty() -> "RE-TRANSCRIBE"
+                                    else -> "TRANSCRIBE FILE"
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.8.sp
+                            )
+                        }
+
+                        if (segments.isNotEmpty() && !isBusy) {
+                            OutlinedButton(
+                                onClick = { confirmAudioDelete = selectedRecording },
+                                border = BorderStroke(1.dp, DriftColors.Hairline),
+                                shape = RoundedCornerShape(20.dp),
+                                modifier = Modifier.height(38.dp)
+                            ) {
+                                Text(
+                                    text = "DELETE AUDIO",
+                                    color = DriftColors.InkBlack,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
                 } else {
                     Surface(
                         color = DriftColors.IceWash,
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 8.dp)
+                            .padding(vertical = 6.dp)
                     ) {
                         Text(
-                            text = "Original audio safely deleted after validation (${formatBytes(selectedRecording.audioBytesFreed)} freed) · Tap any speaker label to rename",
+                            text = "Audio removed (${formatBytes(selectedRecording.audioBytesFreed)} freed) · Transcript preserved · Tap any speaker to rename",
                             color = DriftColors.InkBlack,
                             fontSize = 11.sp,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
@@ -410,17 +503,36 @@ fun LibraryScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = seg.speakerLabel.uppercase(),
-                                    color = DriftColors.BlueInk,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.7.sp,
-                                    modifier = Modifier.clickable {
-                                        renameInput = seg.speakerLabel
-                                        renameTarget = selectedRecording.id to seg.speakerLabel
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = seg.speakerLabel.uppercase(),
+                                        color = DriftColors.BlueInk,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.7.sp,
+                                        modifier = Modifier.clickable {
+                                            renameInput = seg.speakerLabel
+                                            renameTarget = selectedRecording.id to seg.speakerLabel
+                                        }
+                                    )
+                                    if (seg.isOverlapping) {
+                                        Surface(
+                                            color = DriftColors.IceWash,
+                                            shape = CircleShape
+                                        ) {
+                                            Text(
+                                                text = "OVERLAP · ISOLATED",
+                                                color = DriftColors.BlueInk,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
                                     }
-                                )
+                                }
                                 Text(
                                     text = clockFmt.format(Date(wallMs)),
                                     color = DriftColors.InkBlack.copy(alpha = 0.45f),
@@ -444,8 +556,8 @@ fun LibraryScreen(
 }
 
 private fun statusBadge(item: RecordingEntity): String = when (item.transcriptionStatus) {
-    TranscriptionStatus.PENDING_CHARGE -> "WAITING FOR CHARGER"
-    TranscriptionStatus.TRANSCRIBING -> "TRANSCRIBING..."
+    TranscriptionStatus.PENDING_CHARGE -> "AUDIO SAVED · READY TO TRANSCRIBE"
+    TranscriptionStatus.TRANSCRIBING -> "DIARIZING & TRANSCRIBING..."
     TranscriptionStatus.NEEDS_REVIEW -> "NEEDS REVIEW · AUDIO KEPT"
     TranscriptionStatus.VERIFIED -> if (item.audioDeleted) {
         "VERIFIED · TEXT ONLY (${formatBytes(item.audioBytesFreed)} FREED)"
