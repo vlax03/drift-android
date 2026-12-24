@@ -25,34 +25,64 @@ jobs:
       - name: Run unit tests
         run: ./gradlew testDebugUnitTest
 
-      - name: Build debug APK
+      - name: Bundle verified Standard models into APK assets
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/vlax03/drift-android/releases/download/models-v3"
+          DEST="app/src/main/assets/models_v3"
+          mkdir -p "$DEST/parakeet" "$DEST/voxlock"
+
+          curl -fsSL "$BASE/silero_vad.onnx" -o "$DEST/silero_vad.onnx"
+          curl -fsSL "$BASE/encoder.int8.onnx" -o "$DEST/parakeet/encoder.int8.onnx"
+          curl -fsSL "$BASE/decoder.int8.onnx" -o "$DEST/parakeet/decoder.int8.onnx"
+          curl -fsSL "$BASE/joiner.int8.onnx" -o "$DEST/parakeet/joiner.int8.onnx"
+          curl -fsSL "$BASE/tokens.txt" -o "$DEST/parakeet/tokens.txt"
+          curl -fsSL "$BASE/pyannote_segmentation.int8.onnx" -o "$DEST/pyannote_segmentation.int8.onnx"
+          curl -fsSL "$BASE/speaker_en_eres2net.onnx" -o "$DEST/speaker_en_eres2net.onnx"
+          curl -fsSL "$BASE/enroll.onnx" -o "$DEST/voxlock/enroll.onnx"
+          curl -fsSL "$BASE/chunk_int8.onnx" -o "$DEST/voxlock/chunk_int8.onnx"
+
+          cat <<'EOF' > /tmp/bundled_std.sha256
+          9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6  app/src/main/assets/models_v3/silero_vad.onnx
+          928beda4b0aeebed5f577a60d7047a798228073fc3d32782ed3e7526f5760353  app/src/main/assets/models_v3/parakeet/encoder.int8.onnx
+          4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41  app/src/main/assets/models_v3/parakeet/decoder.int8.onnx
+          77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428  app/src/main/assets/models_v3/parakeet/joiner.int8.onnx
+          ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d  app/src/main/assets/models_v3/parakeet/tokens.txt
+          d582f4b4c6b48205de7e0643c57df0df5615a3c176189be3fc461e9d18827b5d  app/src/main/assets/models_v3/pyannote_segmentation.int8.onnx
+          c4947caf150b8502fdd75bbe4089b971ab1ec42e90ee3ba547faca2cde44d9ee  app/src/main/assets/models_v3/speaker_en_eres2net.onnx
+          5d06048c156bb8cd422d29848e6d38fb26a7b39f6f7fd92eccf2a6ed1ce003c6  app/src/main/assets/models_v3/voxlock/enroll.onnx
+          df61a9d0062b0adbcf1182302b1eb8b815f15ac47ea4923e8e164c1aff64121d  app/src/main/assets/models_v3/voxlock/chunk_int8.onnx
+          EOF
+          sha256sum -c /tmp/bundled_std.sha256
+          du -sh "$DEST"
+
+      - name: Build bundled debug APK
         run: ./gradlew assembleDebug
 
-      - name: Package V4.2 MVP APK & checksum
+      - name: Package V4.3 Bundled MVP APK & checksum
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.4.2-mvp.apk
-          (cd dist && sha256sum drift-v0.4.2-mvp.apk > SHA256SUMS.txt)
+          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.4.3-mvp.apk
+          (cd dist && sha256sum drift-v0.4.3-mvp.apk > SHA256SUMS.txt)
+          ls -lh dist/drift-v0.4.3-mvp.apk
           cat dist/SHA256SUMS.txt
 
-      - name: Publish v0.4.2 (V4 Minimalist MVP)
+      - name: Publish v0.4.3 (V4.3 Offline-Bundled MVP)
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v0.4.2
-          name: Drift v0.4.2 (V4 Minimalist MVP — MediaPlayer Playback & BT Pause Fix)
+          tag_name: v0.4.3
+          name: Drift v0.4.3 (V4.3 Offline-Bundled Standard Model + Homepage Model Switch)
           prerelease: true
           body: |
-            Minimalist **V4 MVP (`v0.4.2`)** for Android 10+ (`arm64-v8a`), English-only & local-first.
+            Minimalist **V4.3 MVP (`v0.4.3`)** for Android 10+ (`arm64-v8a`), English-only & 100% offline out of the box.
 
-            ### Fixes in `v0.4.2`
-            - **Native `MediaPlayer` Audio Playback (Zero Plaintext on Disk):**
-              - Replaced raw 16 kHz `AudioTrack` playback with Android's native **`MediaPlayer`** backed by `WavVirtualStream` (`MediaDataSource` wrapping Tink's seekable decrypting channel with an in-memory 44-byte WAV header) plus an automatic unlinked-FD fallback for unusual OEM HALs.
-              - Automatically resets Bluetooth communication routing (`clearCommunicationDevice` + `MODE_NORMAL`) before playing and shares a singleton `CryptoAudioStore` across Capture, Library, and background transcription.
-            - **Bluetooth Headphone Pause & Resume Fixed:**
-              - Single-button Bluetooth headsets often emit `KEYCODE_MEDIA_PLAY` / `onPlay()` on *every* press while no A2DP music is streaming — Drift now routes `PLAY`, `PAUSE`, `PLAY_PAUSE`, and `HEADSETHOOK` events to cleanly toggle Pause ↔ Resume with a 450 ms debounce.
-              - Upgraded `CaptureService` audio focus to `USAGE_MEDIA` + `AUDIOFOCUS_GAIN` with `MediaMetadata` and `setMediaButtonReceiver` so Drift stays pinned above background music apps for headset buttons.
-            - **Bluetooth Mic Silence Trimmer Calibration:**
-              - Tuned dead-air RMS floor to `0.0008f` so quieter Bluetooth HFP headset mics are never accidentally trimmed as silence.
+            ### What's New in `v0.4.3`
+            - **Standard Offline Speech Suite Bundled Inside the APK (~830 MB APK):**
+              - Includes Silero VAD, NVIDIA Parakeet TDT 0.6B v2 INT8, Pyannote Segmentation 3.0, 3D-Speaker ERes2Net EN, and VoxLock INT8 pre-bundled inside the APK (`noCompress`).
+              - Unpacks locally in ~2–3 seconds on first launch with **zero internet required** — ready to record & transcribe immediately after install.
+              - Uninstalling the app cleanly deletes both the APK and all unpacked/downloaded models.
+            - **Homepage `STD | HEAVY` Model Switch & Heavy Model Notice:**
+              - Moved the **Accuracy model (`STD` / `HEAVY`)** toggle switch, `?` explanation bubble, optional **Heavy FP16 (>1 GB RAM)** notice, one-tap download progress, and one-tap **REMOVE HEAVY** action directly onto the Capture homepage (removed from Settings).
           files: |
-            dist/drift-v0.4.2-mvp.apk
+            dist/drift-v0.4.3-mvp.apk
             dist/SHA256SUMS.txt

@@ -1,13 +1,16 @@
 package com.drift.recorder.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -63,14 +67,24 @@ object DriftColors {
 fun CaptureScreen(
     state: CaptureState,
     modelsReady: Boolean,
-    isDownloadingModels: Boolean,
+    isPreparingModels: Boolean,
     modelStatusText: String?,
     modelProgress: Float,
-    onDownloadModels: () -> Unit,
+    useHeavyAsrModel: Boolean,
+    heavyModelReady: Boolean,
+    lowRamForHeavy: Boolean,
+    isDownloadingHeavy: Boolean,
+    heavyProgress: Float,
+    heavyStatusText: String?,
+    onPrepareStandardModels: () -> Unit,
+    onSelectHeavyModel: (Boolean) -> Unit,
+    onDownloadHeavyModel: () -> Unit,
+    onRemoveHeavyModel: () -> Unit,
     onStartOrTogglePause: () -> Unit,
     onFinishSession: () -> Unit
 ) {
     val listState = rememberLazyListState()
+    var showModelHelp by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.chunks.size) {
         if (state.chunks.isNotEmpty()) {
@@ -82,10 +96,187 @@ fun CaptureScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(DriftColors.CanvasWhite)
-            .padding(horizontal = 28.dp, vertical = 24.dp),
+            .padding(horizontal = 28.dp, vertical = 18.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Spacer(Modifier.height(20.dp))
+        // Minimalist homepage STD / HEAVY model switcher & Heavy model notice (hidden during active capture)
+        AnimatedVisibility(visible = !state.hasActiveSession) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "MODEL",
+                            color = DriftColors.InkBlack,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.4.sp
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(18.dp)
+                                .background(
+                                    color = if (showModelHelp) DriftColors.BlueInk else DriftColors.IceWash,
+                                    shape = CircleShape
+                                )
+                                .clickable { showModelHelp = !showModelHelp },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "?",
+                                color = if (showModelHelp) DriftColors.CanvasWhite else DriftColors.BlueInk,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    // Minimal segmented STD | HEAVY toggle pill
+                    Surface(
+                        color = DriftColors.IceWash.copy(alpha = 0.7f),
+                        shape = CircleShape
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(2.dp),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            listOf(false to "STD", true to "HEAVY").forEach { (heavy, label) ->
+                                val selected = useHeavyAsrModel == heavy
+                                Surface(
+                                    color = if (selected) DriftColors.InkBlack else Color.Transparent,
+                                    shape = CircleShape,
+                                    modifier = Modifier.clickable { onSelectHeavyModel(heavy) }
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (selected) DriftColors.CanvasWhite else DriftColors.BlueInk,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.6.sp,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                AnimatedVisibility(visible = showModelHelp) {
+                    Surface(
+                        color = DriftColors.IceWash.copy(alpha = 0.7f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
+                    ) {
+                        Text(
+                            text = "STD is built into Drift and ready offline (~800 MB RAM). HEAVY uses full-precision Parakeet FP16 (~1.2 GB download, >1 GB RAM) for maximum transcription accuracy.",
+                            color = DriftColors.InkBlack.copy(alpha = 0.8f),
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+
+                // Contextual 1-line Heavy model notice / download / remove strip
+                Spacer(Modifier.height(6.dp))
+                when {
+                    !useHeavyAsrModel && !heavyModelReady -> {
+                        Text(
+                            text = "Heavy model (>1 GB RAM) available for higher accuracy · switch to HEAVY",
+                            color = DriftColors.InkBlack.copy(alpha = 0.48f),
+                            fontSize = 11.sp,
+                            modifier = Modifier.clickable { onSelectHeavyModel(true) }
+                        )
+                    }
+                    useHeavyAsrModel && !heavyModelReady -> {
+                        if (isDownloadingHeavy) {
+                            Text(
+                                text = heavyStatusText ?: "Downloading Heavy FP16 model...",
+                                color = DriftColors.BlueInk,
+                                fontSize = 11.sp
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            LinearProgressIndicator(
+                                progress = { heavyProgress },
+                                color = DriftColors.BlueInk,
+                                trackColor = DriftColors.IceWash,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            if (lowRamForHeavy) {
+                                Text(
+                                    text = "Phone RAM is tight for FP16 — auto-falls back to STD if needed.",
+                                    color = DriftColors.BlueInk,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(bottom = 4.dp)
+                                )
+                            }
+                            if (!heavyStatusText.isNullOrBlank()) {
+                                Text(
+                                    text = heavyStatusText,
+                                    color = DriftColors.BlueInk,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(bottom = 4.dp)
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onDownloadHeavyModel,
+                                border = BorderStroke(1.dp, DriftColors.InkBlack),
+                                shape = RoundedCornerShape(20.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(36.dp)
+                            ) {
+                                Text(
+                                    text = "DOWNLOAD HEAVY MODEL (~1.2 GB)",
+                                    color = DriftColors.InkBlack,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = 0.8.sp
+                                )
+                            }
+                        }
+                    }
+                    heavyModelReady -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (useHeavyAsrModel) "Heavy FP16 active" else "Standard active · Heavy ready",
+                                color = DriftColors.InkBlack.copy(alpha = 0.55f),
+                                fontSize = 11.sp
+                            )
+                            Text(
+                                text = "REMOVE HEAVY",
+                                color = DriftColors.BlueInk,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.6.sp,
+                                modifier = Modifier.clickable(enabled = !isDownloadingHeavy) {
+                                    onRemoveHeavyModel()
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(14.dp))
 
         Text(
             text = formatElapsed(state.elapsedMs),
@@ -107,14 +298,14 @@ fun CaptureScreen(
             )
         }
 
-        Spacer(Modifier.height(24.dp))
+        Spacer(Modifier.height(20.dp))
 
         AcousticHorizonWave(
             amplitude = state.rmsAmplitude,
             isActive = state.isRecording && !state.isPausedByUser && !state.isPausedByFocus,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(190.dp)
+                .height(180.dp)
         )
 
         if (!modelsReady) {
@@ -126,12 +317,12 @@ fun CaptureScreen(
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Text(
-                        text = modelStatusText ?: "Download offline models once (~740 MB).",
+                        text = modelStatusText ?: "Preparing built-in Standard model...",
                         color = DriftColors.InkBlack,
                         fontSize = 13.sp,
                         lineHeight = 18.sp
                     )
-                    if (isDownloadingModels) {
+                    if (isPreparingModels) {
                         Spacer(Modifier.height(8.dp))
                         LinearProgressIndicator(
                             progress = { modelProgress },
@@ -187,8 +378,8 @@ fun CaptureScreen(
 
         if (!state.hasActiveSession) {
             Button(
-                onClick = { if (!modelsReady && !isDownloadingModels) onDownloadModels() else onStartOrTogglePause() },
-                enabled = !isDownloadingModels,
+                onClick = { if (!modelsReady && !isPreparingModels) onPrepareStandardModels() else onStartOrTogglePause() },
+                enabled = !isPreparingModels,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = DriftColors.InkBlack,
                     contentColor = DriftColors.CanvasWhite
@@ -206,8 +397,8 @@ fun CaptureScreen(
                 Spacer(Modifier.width(10.dp))
                 Text(
                     text = when {
-                        isDownloadingModels -> "DOWNLOADING..."
-                        !modelsReady -> "DOWNLOAD MODELS"
+                        isPreparingModels -> "PREPARING..."
+                        !modelsReady -> "RETRY SETUP"
                         else -> "RECORD"
                     },
                     fontSize = 13.sp,

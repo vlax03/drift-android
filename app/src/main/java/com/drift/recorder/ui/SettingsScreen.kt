@@ -20,7 +20,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -49,14 +48,7 @@ fun SettingsScreen(
     pendingChargeCount: Int,
     pendingSyncCount: Int,
     totalBytesFreed: Long,
-    heavyModelReady: Boolean,
-    lowRamForHeavy: Boolean,
-    isDownloadingHeavy: Boolean,
-    heavyProgress: Float,
-    heavyStatusText: String?,
     onUpdateSettings: ((DriftSettings) -> DriftSettings) -> Unit,
-    onDownloadHeavyModel: () -> Unit,
-    onRemoveHeavyModel: () -> Unit,
     onTranscribeNow: () -> Unit,
     onSyncNow: () -> Unit,
     onTestDingDong: () -> Unit
@@ -111,7 +103,7 @@ fun SettingsScreen(
             openHelpKey = openHelpKey,
             onToggleHelp = ::toggleHelp,
             title = "Trim silence",
-            helpText = "Skips dead air while keeping a 0.5s pre-roll before speech starts. Example: a 20-minute recording with 30% silence uses ~25 MB instead of ~37 MB.",
+            helpText = "Skips dead air while keeping a 0.25s pre-roll before speech starts. Example: a 20-minute recording with 30% silence uses ~25 MB instead of ~37 MB.",
             checked = settings.trimSilenceDuringCapture,
             onCheckedChange = { v -> onUpdateSettings { it.copy(trimSilenceDuringCapture = v) } }
         )
@@ -125,127 +117,6 @@ fun SettingsScreen(
             checked = settings.autoDeleteAudioAfterValidation,
             onCheckedChange = { v -> onUpdateSettings { it.copy(autoDeleteAudioAfterValidation = v) } }
         )
-
-        // Accuracy model tier selector (Standard INT8 vs Heavy FP16 >1 GB RAM)
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(
-                        text = "Accuracy model",
-                        color = DriftColors.InkBlack,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    HelpBubble(
-                        active = openHelpKey == "asr_tier",
-                        onClick = { toggleHelp("asr_tier") }
-                    )
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(false to "STD", true to "HEAVY").forEach { (heavy, label) ->
-                        val selected = settings.useHeavyAsrModel == heavy
-                        Surface(
-                            color = if (selected) DriftColors.InkBlack else DriftColors.IceWash,
-                            shape = CircleShape,
-                            modifier = Modifier.clickable {
-                                onUpdateSettings { it.copy(useHeavyAsrModel = heavy) }
-                            }
-                        ) {
-                            Text(
-                                text = label,
-                                color = if (selected) DriftColors.CanvasWhite else DriftColors.BlueInk,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                            )
-                        }
-                    }
-                }
-            }
-            AnimatedVisibility(visible = openHelpKey == "asr_tier") {
-                HelpCallout(
-                    "STD uses Parakeet INT8 (~800 MB RAM). HEAVY uses full-precision Parakeet FP16 (~1.2 GB download, ~1.6 GB RAM) with zero quantization loss for higher accuracy on phones with extra RAM."
-                )
-            }
-
-            if (settings.useHeavyAsrModel && lowRamForHeavy) {
-                Text(
-                    text = "Phone RAM is tight for FP16 — Drift will auto-fall back to STD if needed.",
-                    color = DriftColors.BlueInk,
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)
-                )
-            }
-
-            if (settings.useHeavyAsrModel && !heavyModelReady) {
-                Spacer(Modifier.height(4.dp))
-                if (isDownloadingHeavy) {
-                    Text(
-                        text = heavyStatusText ?: "Downloading heavy FP16 model...",
-                        color = DriftColors.BlueInk,
-                        fontSize = 11.sp
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    LinearProgressIndicator(
-                        progress = { heavyProgress },
-                        color = DriftColors.BlueInk,
-                        trackColor = DriftColors.IceWash,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                } else {
-                    Text(
-                        text = heavyStatusText?.takeIf { it.isNotBlank() }
-                            ?: "Using STD until Heavy model is downloaded.",
-                        color = DriftColors.BlueInk,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(bottom = 4.dp)
-                    )
-                    OutlinedButton(
-                        onClick = onDownloadHeavyModel,
-                        border = BorderStroke(1.dp, DriftColors.InkBlack),
-                        shape = RoundedCornerShape(24.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = "DOWNLOAD HEAVY MODEL (~1.2 GB)",
-                            color = DriftColors.InkBlack,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 0.8.sp
-                        )
-                    }
-                }
-            } else if (heavyModelReady) {
-                OutlinedButton(
-                    onClick = onRemoveHeavyModel,
-                    enabled = !isDownloadingHeavy,
-                    border = BorderStroke(1.dp, DriftColors.Hairline),
-                    shape = RoundedCornerShape(24.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 4.dp)
-                ) {
-                    Text(
-                        text = "REMOVE HEAVY MODEL (FREE ~1.2 GB)",
-                        color = DriftColors.InkBlack.copy(alpha = 0.7f),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        letterSpacing = 0.8.sp
-                    )
-                }
-            }
-        }
 
         if (pendingChargeCount > 0) {
             OutlinedButton(

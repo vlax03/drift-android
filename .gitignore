@@ -11,3 +11,4 @@ dist/
 *.aab
 *.iml
 .DS_Store
+app/src/main/assets/models_v3/

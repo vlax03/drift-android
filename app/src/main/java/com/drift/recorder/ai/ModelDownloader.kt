@@ -18,7 +18,8 @@ data class ModelAsset(
 
 class ModelDownloader(context: Context) {
 
-    val modelsDir = File(context.filesDir, "models_v3").apply { mkdirs() }
+    private val appContext = context.applicationContext
+    val modelsDir = File(appContext.filesDir, "models_v3").apply { mkdirs() }
 
     val requiredAssets = listOf(
         ModelAsset(
@@ -120,6 +121,94 @@ class ModelDownloader(context: Context) {
         info.totalMem >= MIN_RECOMMENDED_HEAVY_RAM_BYTES
     }.getOrDefault(true)
 
+    fun hasBundledStandardModels(): Boolean = runCatching {
+        appContext.assets.open("models_v3/silero_vad.onnx").use { }
+        appContext.assets.open("models_v3/parakeet/encoder.int8.onnx").use { }
+        true
+    }.getOrDefault(false)
+
+    /**
+     * Ensures the Standard offline model suite is ready on disk:
+     * - If bundled inside the APK (`assets/models_v3/`), extracts locally in ~2-3 seconds with
+     *   zero internet connection needed.
+     * - Otherwise falls back to verified HTTPS download from GitHub Releases.
+     */
+    suspend fun ensureStandardModelsReady(
+        onProgress: (completedFiles: Int, totalFiles: Int, fileProgress: Float, fileName: String) -> Unit
+    ) {
+        if (areModelsReady()) return
+        if (hasBundledStandardModels()) {
+            unpackBundledStandardModels(onProgress)
+        } else {
+            downloadMissingModels(onProgress)
+        }
+    }
+
+    private suspend fun unpackBundledStandardModels(
+        onProgress: (completedFiles: Int, totalFiles: Int, fileProgress: Float, fileName: String) -> Unit
+    ) = withContext(Dispatchers.IO) {
+        cleanupTempFiles()
+        val freeMb = availableStorageMb()
+        check(freeMb >= MIN_REQUIRED_STD_STORAGE_MB) {
+            "Need at least $MIN_REQUIRED_STD_STORAGE_MB MB free storage to unpack models (only $freeMb MB available)"
+        }
+
+        requiredAssets.forEachIndexed { index, asset ->
+            val target = File(modelsDir, asset.relativePath)
+            if (target.exists() && target.length() > 0L) {
+                withContext(Dispatchers.Main) {
+                    onProgress(index + 1, requiredAssets.size, 1f, target.name)
+                }
+                return@forEachIndexed
+            }
+
+            target.parentFile?.mkdirs()
+            val temp = File(target.parentFile, "${target.name}.tmp")
+            val assetPath = "models_v3/${asset.relativePath}"
+            val totalBytes = runCatching {
+                appContext.assets.openFd(assetPath).use { it.length }
+            }.getOrDefault(1L).coerceAtLeast(1L)
+
+            try {
+                var copied = 0L
+                val buf = ByteArray(131_072)
+                var lastUiUpdateMs = 0L
+
+                appContext.assets.open(assetPath).use { input ->
+                    temp.outputStream().use { out ->
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            copied += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastUiUpdateMs >= 80L || copied >= totalBytes) {
+                                lastUiUpdateMs = now
+                                val frac = (copied.toFloat() / totalBytes).coerceIn(0f, 1f)
+                                withContext(Dispatchers.Main) {
+                                    onProgress(index, requiredAssets.size, frac, target.name)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (target.exists()) target.delete()
+                check(temp.renameTo(target)) {
+                    "Failed to unpack ${asset.relativePath}"
+                }
+                withContext(Dispatchers.Main) {
+                    onProgress(index + 1, requiredAssets.size, 1f, target.name)
+                }
+            } catch (e: Exception) {
+                temp.delete()
+                throw e
+            }
+        }
+
+        cleanupLegacyModelDirs()
+    }
+
     suspend fun downloadMissingModels(
         onProgress: (completedFiles: Int, totalFiles: Int, fileProgress: Float, fileName: String) -> Unit
     ) {
@@ -131,6 +220,10 @@ class ModelDownloader(context: Context) {
             }
         }
         downloadAssetList(requiredAssets, onProgress)
+        cleanupLegacyModelDirs()
+    }
+
+    private fun cleanupLegacyModelDirs() {
         // Reclaim storage from legacy v0.1 / v0.2 model directories on upgrade
         listOf("models", "models_v2").forEach { legacy ->
             val legacyDir = File(modelsDir.parentFile, legacy)

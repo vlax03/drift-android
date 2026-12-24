@@ -184,7 +184,37 @@ class MainActivity : ComponentActivity() {
         val pendingSyncCount by db.dao().observePendingSyncCount().collectAsState(initial = 0)
         val totalBytesFreed by db.dao().observeTotalBytesFreed().collectAsState(initial = 0L)
 
+        fun prepareStandardModels() {
+            if (isDownloadingModels || modelsReady) return
+            isDownloadingModels = true
+            modelStatusText = if (modelDownloader.hasBundledStandardModels()) {
+                "Preparing built-in Standard model..."
+            } else {
+                "Downloading Standard model..."
+            }
+            uiScope.launch {
+                runCatching {
+                    modelDownloader.ensureStandardModelsReady { done, total, frac, name ->
+                        modelProgress = ((done + frac) / total.toFloat()).coerceIn(0f, 1f)
+                        modelStatusText = if (modelDownloader.hasBundledStandardModels()) {
+                            "Preparing $name ($done/$total)"
+                        } else {
+                            "Fetching $name ($done/$total)"
+                        }
+                    }
+                    modelsReady = modelDownloader.areModelsReady()
+                    modelStatusText = null
+                }.onFailure { err ->
+                    modelStatusText = "Setup failed: ${err.message}"
+                }
+                isDownloadingModels = false
+            }
+        }
+
         LaunchedEffect(Unit) {
+            if (!modelsReady) {
+                prepareStandardModels()
+            }
             availableUpdate = appUpdater.checkForUpdate()
         }
 
@@ -315,25 +345,40 @@ class MainActivity : ComponentActivity() {
                     0 -> CaptureScreen(
                         state = capture,
                         modelsReady = modelsReady,
-                        isDownloadingModels = isDownloadingModels,
+                        isPreparingModels = isDownloadingModels,
                         modelStatusText = modelStatusText,
                         modelProgress = modelProgress,
-                        onDownloadModels = {
-                            isDownloadingModels = true
-                            modelStatusText = "Downloading..."
+                        useHeavyAsrModel = settings.useHeavyAsrModel,
+                        heavyModelReady = heavyModelReady,
+                        lowRamForHeavy = remember { !modelDownloader.hasRecommendedRamForHeavyModel(this@MainActivity) },
+                        isDownloadingHeavy = isDownloadingHeavy,
+                        heavyProgress = heavyProgress,
+                        heavyStatusText = heavyStatusText,
+                        onPrepareStandardModels = ::prepareStandardModels,
+                        onSelectHeavyModel = { heavy ->
+                            applySettingsUpdate { it.copy(useHeavyAsrModel = heavy) }
+                        },
+                        onDownloadHeavyModel = {
+                            isDownloadingHeavy = true
+                            heavyStatusText = "Starting heavy model download..."
                             uiScope.launch {
                                 runCatching {
-                                    modelDownloader.downloadMissingModels { done, total, frac, name ->
-                                        modelProgress = ((done + frac) / total.toFloat()).coerceIn(0f, 1f)
-                                        modelStatusText = "Fetching $name ($done/$total)"
+                                    modelDownloader.downloadHeavyModel { done, total, frac, name ->
+                                        heavyProgress = ((done + frac) / total.toFloat()).coerceIn(0f, 1f)
+                                        heavyStatusText = "Fetching $name ($done/$total)"
                                     }
-                                    modelsReady = modelDownloader.areModelsReady()
-                                    modelStatusText = null
+                                    heavyModelReady = modelDownloader.isHeavyModelReady()
+                                    heavyStatusText = null
                                 }.onFailure { err ->
-                                    modelStatusText = "Download failed: ${err.message}"
+                                    heavyStatusText = "Failed: ${err.message}"
                                 }
-                                isDownloadingModels = false
+                                isDownloadingHeavy = false
                             }
+                        },
+                        onRemoveHeavyModel = {
+                            modelDownloader.deleteHeavyModel()
+                            heavyModelReady = false
+                            applySettingsUpdate { it.copy(useHeavyAsrModel = false) }
                         },
                         onStartOrTogglePause = {
                             if (capture.hasActiveSession) {
@@ -452,34 +497,7 @@ class MainActivity : ComponentActivity() {
                         pendingChargeCount = pendingChargeCount,
                         pendingSyncCount = pendingSyncCount,
                         totalBytesFreed = totalBytesFreed,
-                        heavyModelReady = heavyModelReady,
-                        lowRamForHeavy = remember { !modelDownloader.hasRecommendedRamForHeavyModel(this@MainActivity) },
-                        isDownloadingHeavy = isDownloadingHeavy,
-                        heavyProgress = heavyProgress,
-                        heavyStatusText = heavyStatusText,
                         onUpdateSettings = ::applySettingsUpdate,
-                        onDownloadHeavyModel = {
-                            isDownloadingHeavy = true
-                            heavyStatusText = "Starting heavy model download..."
-                            uiScope.launch {
-                                runCatching {
-                                    modelDownloader.downloadHeavyModel { done, total, frac, name ->
-                                        heavyProgress = ((done + frac) / total.toFloat()).coerceIn(0f, 1f)
-                                        heavyStatusText = "Fetching $name ($done/$total)"
-                                    }
-                                    heavyModelReady = modelDownloader.isHeavyModelReady()
-                                    heavyStatusText = null
-                                }.onFailure { err ->
-                                    heavyStatusText = "Failed: ${err.message}"
-                                }
-                                isDownloadingHeavy = false
-                            }
-                        },
-                        onRemoveHeavyModel = {
-                            modelDownloader.deleteHeavyModel()
-                            heavyModelReady = false
-                            applySettingsUpdate { it.copy(useHeavyAsrModel = false) }
-                        },
                         onTranscribeNow = {
                             requestTranscription(null, "$pendingChargeCount pending recordings")
                         },
