@@ -85,7 +85,7 @@ fun SettingsScreen(
 
         SettingToggleRow(
             title = "Transcribe only when plugged in",
-            subtitle = "Records with tiny 640 KB VAD all day, then automatically runs Pyannote 3.0 + Moonshine v2 Base EN when connected to power.",
+            subtitle = "Records with tiny 640 KB VAD all day, then automatically runs Pyannote 3.0 + Parakeet TDT 0.6B v2 when connected to power.",
             checked = settings.transcribeOnlyWhenCharging,
             onCheckedChange = { v -> onUpdateSettings { it.copy(transcribeOnlyWhenCharging = v) } }
         )

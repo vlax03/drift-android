@@ -1,9 +1,9 @@
 package com.drift.recorder.ai
 
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
-import com.k2fsa.sherpa.onnx.OfflineMoonshineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
@@ -158,14 +158,16 @@ class LocalSpeechEngine(private val modelsDir: File) {
         initializeVadOnly()
 
         if (recognizer == null) {
-            val moonshineDir = File(modelsDir, "moonshine")
+            val parakeetDir = File(modelsDir, "parakeet")
             val sttConfig = OfflineRecognizerConfig(
                 modelConfig = OfflineModelConfig(
-                    moonshine = OfflineMoonshineModelConfig(
-                        encoder = File(moonshineDir, "encoder_model.ort").absolutePath,
-                        mergedDecoder = File(moonshineDir, "decoder_model_merged.ort").absolutePath
+                    transducer = OfflineTransducerModelConfig(
+                        encoder = File(parakeetDir, "encoder.int8.onnx").absolutePath,
+                        decoder = File(parakeetDir, "decoder.int8.onnx").absolutePath,
+                        joiner = File(parakeetDir, "joiner.int8.onnx").absolutePath
                     ),
-                    tokens = File(moonshineDir, "tokens.txt").absolutePath,
+                    tokens = File(parakeetDir, "tokens.txt").absolutePath,
+                    modelType = "nemo_transducer",
                     numThreads = 3,
                     provider = "cpu"
                 )

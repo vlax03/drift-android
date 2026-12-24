@@ -39,22 +39,24 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: v0.3.0-mvp
-          name: Drift v0.3.0-mvp (Pyannote 3.0 + VoxLock Overlap Isolation + Per-File Transcribe)
+          name: Drift v0.3.0-mvp (Parakeet TDT 0.6B v2 + Pyannote 3.0 + VoxLock + Per-File Transcribe)
           prerelease: true
           body: |
             Installable debug APK for Android 10+ (`arm64-v8a`), English-only & local-first:
 
-            ### What's Fixed & New in v0.3.0-mvp
+            ### What's New & Fixed in v0.3.0-mvp
+            - **Top-Ranked Local English ASR — NVIDIA Parakeet TDT 0.6B v2 INT8:**
+              - Replaces Moonshine with NVIDIA's #1 open-source English transducer model (~6% WER, beats Whisper Large v3, full punctuation & capitalization, virtually immune to repetition hallucination loops).
+              - Runs sequentially after diarization & overlap isolation so models never stack in RAM.
             - **Fixed Over-Splitting (2 speakers becoming 5):**
-              - Replaced greedy per-utterance matching with **Pyannote Segmentation 3.0** (`ExcludeOverlap`) + **3D-Speaker ERes2Net EN** + global complete-linkage `FastClustering` (`threshold = 0.68f`).
+              - Replaced greedy matching with **Pyannote Segmentation 3.0** (`ExcludeOverlap`) + **3D-Speaker ERes2Net EN** + global complete-linkage `FastClustering` (`threshold = 0.68f`).
               - Added **Expected Speakers** selector (`AUTO`, `2`, `3`, `4`) in Settings so 1-on-1 conversations lock cleanly to 2 speakers.
               - Upgraded Live Mode to an L2-normalized running-centroid speaker tracker.
             - **Fixed Overlapping Speech Accuracy (VoxLock Target-Speaker Voice Isolation):**
-              - Extracts clean solo voice references per speaker and uses **VoxLock INT8** to physically isolate each speaker's voice during overlapping cross-talk before Moonshine v2 Base EN transcribes each turn.
-              - Runs models sequentially (~300 MB peak RAM, well inside 1 GB).
+              - Extracts clean solo voice references per speaker and uses **VoxLock INT8** to physically isolate each speaker's voice during overlapping cross-talk before Parakeet transcribes each turn.
             - **Manual Audio Retention & Per-File Transcription in Library:**
               - Audio files are now **kept by default** until you manually tap **DELETE AUDIO** (keeps transcript) or delete the recording.
-              - Tap **TRANSCRIBE FILE** / **RE-TRANSCRIBE** (or the waveform icon) on any individual recording in the **LIBRARY** tab.
+              - Tap **TRANSCRIBE FILE** / **RE-TRANSCRIBE** (or the waveform icon) on any individual recording in **LIBRARY**.
               - If not connected to power and/or Wi-Fi, Drift presents a checklist with **each individual setting** to allow before starting the task.
           files: |
             dist/drift-v0.3.0-mvp-debug.apk

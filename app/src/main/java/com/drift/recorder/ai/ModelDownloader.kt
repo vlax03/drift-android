@@ -25,19 +25,24 @@ class ModelDownloader(context: Context) {
             expectedSha256 = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
         ),
         ModelAsset(
-            relativePath = "moonshine/encoder_model.ort",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/encoder_model.ort",
-            expectedSha256 = "7c66495948d0d08ec1af454cd4b5514862ae6511e94712a60e6d83eaec8dc8cf"
+            relativePath = "parakeet/encoder.int8.onnx",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/encoder.int8.onnx",
+            expectedSha256 = "928beda4b0aeebed5f577a60d7047a798228073fc3d32782ed3e7526f5760353"
         ),
         ModelAsset(
-            relativePath = "moonshine/decoder_model_merged.ort",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/decoder_model_merged.ort",
-            expectedSha256 = "d9d7b333af34bc552580576ddcf248a1c6c839e0d3b43b09afb9376ed009899d"
+            relativePath = "parakeet/decoder.int8.onnx",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/decoder.int8.onnx",
+            expectedSha256 = "4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41"
         ),
         ModelAsset(
-            relativePath = "moonshine/tokens.txt",
+            relativePath = "parakeet/joiner.int8.onnx",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/joiner.int8.onnx",
+            expectedSha256 = "77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428"
+        ),
+        ModelAsset(
+            relativePath = "parakeet/tokens.txt",
             url = "https://github.com/vlax03/drift-android/releases/download/models-v3/tokens.txt",
-            expectedSha256 = "2870d843e14c1e187bf1913a521562a63b53933814bd7f2145120468f494a049"
+            expectedSha256 = "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d"
         ),
         ModelAsset(
             relativePath = "pyannote_segmentation.int8.onnx",
@@ -84,8 +89,8 @@ class ModelDownloader(context: Context) {
 
             val conn = (URL(asset.url).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
-                connectTimeout = 15_000
-                readTimeout = 60_000
+                connectTimeout = 20_000
+                readTimeout = 120_000
                 setRequestProperty("User-Agent", "Drift-Android")
             }
 
@@ -96,7 +101,7 @@ class ModelDownloader(context: Context) {
                 }
                 val totalBytes = conn.contentLengthLong.coerceAtLeast(1L)
                 var downloaded = 0L
-                val buf = ByteArray(16_384)
+                val buf = ByteArray(65_536)
                 var lastUiUpdateMs = 0L
 
                 conn.inputStream.use { input ->

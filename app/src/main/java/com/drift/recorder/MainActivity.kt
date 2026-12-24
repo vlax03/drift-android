@@ -218,7 +218,7 @@ class MainActivity : ComponentActivity() {
         fun requestTranscription(recordingId: String?, title: String) {
             if (!modelDownloader.areModelsReady()) {
                 activeTab = 0
-                modelStatusText = "Download local English + Diarization models first (~238 MB)."
+                modelStatusText = "Download local Parakeet TDT 0.6B v2 + Diarization models first (~740 MB)."
                 return
             }
             val cond = DeviceConditionChecker.check(this@MainActivity)

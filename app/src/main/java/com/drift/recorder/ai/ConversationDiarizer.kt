@@ -3,7 +3,6 @@ package com.drift.recorder.ai
 import com.drift.recorder.data.SegmentEntity
 import com.k2fsa.sherpa.onnx.FastClusteringConfig
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
-import com.k2fsa.sherpa.onnx.OfflineMoonshineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSpeakerDiarization
@@ -14,6 +13,7 @@ import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiser
 import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserConfig
 import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserModelConfig
 import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserVoxLockModelConfig
+import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -41,10 +41,13 @@ data class SpeakerTurn(
  * 2. VoxLock Target-Speaker Voice Isolation (for overlapping speech):
  *    - Extracts >= 3.2s of clean non-overlapping solo speech per speaker as a voice reference.
  *    - When two speakers talk over each other, runs VoxLock separately for each speaker to strip
- *      out the interfering voice before Moonshine v2 Base EN transcribes each turn.
- * 3. Memory-safe sequential execution:
- *    - Releases Diarizer -> releases VoxLock -> loads Moonshine -> releases Moonshine
- *      so peak RAM stays around ~300 MB (well inside a 1 GB RAM budget).
+ *      out the interfering voice before transcription.
+ * 3. NVIDIA Parakeet TDT 0.6B v2 INT8:
+ *    - Top-ranked local English ASR with full punctuation/capitalization and virtually zero
+ *      repetition hallucination loops.
+ * 4. Memory-safe sequential execution:
+ *    - Releases Diarizer -> releases VoxLock -> loads Parakeet -> releases Parakeet
+ *      so models never overlap in RAM.
  */
 class ConversationDiarizer(
     private val modelsDir: File,
@@ -89,17 +92,19 @@ class ConversationDiarizer(
             isCancelled = isCancelled
         ) ?: return@withContext false to emptyList()
 
-        // Stage 3: Transcribe every clean / voice-isolated clip with Moonshine v2 Base EN
-        val moonshineDir = File(modelsDir, "moonshine")
+        // Stage 3: Transcribe every clean / voice-isolated clip with NVIDIA Parakeet TDT 0.6B v2 INT8
+        val parakeetDir = File(modelsDir, "parakeet")
         val recognizer = OfflineRecognizer(
             assetManager = null,
             config = OfflineRecognizerConfig(
                 modelConfig = OfflineModelConfig(
-                    moonshine = OfflineMoonshineModelConfig(
-                        encoder = File(moonshineDir, "encoder_model.ort").absolutePath,
-                        mergedDecoder = File(moonshineDir, "decoder_model_merged.ort").absolutePath
+                    transducer = OfflineTransducerModelConfig(
+                        encoder = File(parakeetDir, "encoder.int8.onnx").absolutePath,
+                        decoder = File(parakeetDir, "decoder.int8.onnx").absolutePath,
+                        joiner = File(parakeetDir, "joiner.int8.onnx").absolutePath
                     ),
-                    tokens = File(moonshineDir, "tokens.txt").absolutePath,
+                    tokens = File(parakeetDir, "tokens.txt").absolutePath,
+                    modelType = "nemo_transducer",
                     numThreads = 3,
                     provider = "cpu"
                 )
