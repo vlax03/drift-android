@@ -104,7 +104,7 @@ class ChargingTranscriptionWorker(
                 }
 
                 val timeline = cryptoStore.readTimelineIndex(rec.id)
-                val (completedFully, produced) = processEncryptedRecordingInWindows(
+                val (completedFully, produced, totalAudioSamples) = processEncryptedRecordingInWindows(
                     recording = rec,
                     timeline = timeline,
                     cryptoStore = cryptoStore,
@@ -125,7 +125,24 @@ class ChargingTranscriptionWorker(
                 }
 
                 val persisted = dao.getSegmentsOnce(rec.id)
-                val effectiveSpeechMs = if (rec.speechDurationMs > 0L) rec.speechDurationMs else rec.durationMs
+                if (totalAudioSamples == 0L) {
+                    dao.updateTranscriptionResult(
+                        id = rec.id,
+                        status = TranscriptionStatus.VERIFIED,
+                        summary = "No speech audio captured",
+                        audioDeleted = false,
+                        audioBytesFreed = 0L,
+                        syncStatus = SyncStatus.NOT_SYNCED
+                    )
+                    currentRecordingId = null
+                    return@forEachIndexed
+                }
+
+                val effectiveSpeechMs = if (rec.speechDurationMs > 0L) {
+                    rec.speechDurationMs
+                } else {
+                    (totalAudioSamples * 1000L) / 16_000L
+                }
                 val validation = TranscriptValidator.validate(persisted, effectiveSpeechMs)
 
                 if (validation.isValid) {
@@ -166,7 +183,7 @@ class ChargingTranscriptionWorker(
             }
 
             return@withLock Result.success()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             currentRecordingId?.let { id ->
                 runCatching { dao.updateStatus(id, TranscriptionStatus.PENDING_CHARGE) }
             }
@@ -175,8 +192,9 @@ class ChargingTranscriptionWorker(
     }
 
     /**
-     * Streams decrypted 16 kHz PCM into 8-minute float windows (~30 MB RAM max) and passes
-     * each window through Pyannote 3.0 + ERes2Net + VoxLock + Moonshine v2 Base EN.
+     * Streams decrypted 16 kHz PCM into 8-minute float windows (~30 MB RAM max) with strict
+     * 2-byte PCM alignment carry-over across stream reads, then passes each window through
+     * Pyannote 3.0 + ERes2Net + VoxLock + Parakeet TDT 0.6B v2.
      */
     private suspend fun processEncryptedRecordingInWindows(
         recording: RecordingEntity,
@@ -184,38 +202,33 @@ class ChargingTranscriptionWorker(
         cryptoStore: CryptoAudioStore,
         diarizer: ConversationDiarizer,
         settings: DriftSettings
-    ): Pair<Boolean, List<SegmentEntity>> {
+    ): Triple<Boolean, List<SegmentEntity>, Long> {
         val windowMaxSamples = 8 * 60 * 16_000 // 8 minutes per window
         val readBuf = ByteArray(16_384)
         val allSegments = mutableListOf<SegmentEntity>()
         var totalSamplesProcessed = 0L
+        var carryByte: Byte? = null
 
         cryptoStore.openDecryptedInput(recording.id).use { input ->
             var eof = false
             while (!eof) {
-                if (isStopped) return false to emptyList()
+                if (isStopped) return Triple(false, emptyList(), totalSamplesProcessed)
 
                 val windowList = ArrayList<FloatArray>()
                 var windowSamples = 0
                 while (windowSamples < windowMaxSamples) {
-                    if (isStopped) return false to emptyList()
+                    if (isStopped) return Triple(false, emptyList(), totalSamplesProcessed)
                     val n = input.read(readBuf)
                     if (n <= 0) {
                         eof = true
                         break
                     }
-                    val sampleCount = n / 2
-                    if (sampleCount <= 0) continue
+                    val (floats, nextCarry) = pcmBytesToFloatsAligned(readBuf, n, carryByte)
+                    carryByte = nextCarry
+                    if (floats.isEmpty()) continue
 
-                    val shorts = ShortArray(sampleCount)
-                    ByteBuffer.wrap(readBuf, 0, sampleCount * 2)
-                        .order(ByteOrder.LITTLE_ENDIAN)
-                        .asShortBuffer()
-                        .get(shorts)
-
-                    val floats = FloatArray(sampleCount) { i -> shorts[i] / 32768f }
                     windowList += floats
-                    windowSamples += sampleCount
+                    windowSamples += floats.size
                 }
 
                 if (windowSamples == 0) break
@@ -241,13 +254,13 @@ class ChargingTranscriptionWorker(
                     useHeavyAsrModel = settings.useHeavyAsrModel,
                     isCancelled = { isStopped }
                 )
-                if (!ok) return false to emptyList()
+                if (!ok) return Triple(false, emptyList(), totalSamplesProcessed)
                 allSegments += segs
                 totalSamplesProcessed += windowSamples
             }
         }
 
-        return true to allSegments
+        return Triple(true, allSegments, totalSamplesProcessed)
     }
 
     private fun buildForegroundInfo(status: String): ForegroundInfo {
@@ -274,6 +287,52 @@ class ChargingTranscriptionWorker(
         private const val WORK_QUEUE = "drift_transcribe_queue"
         const val KEY_RECORDING_ID = "recording_id"
         private val workerMutex = Mutex()
+
+        /**
+         * Converts little-endian 16-bit PCM bytes into normalized [-1, 1] floats while carrying
+         * over any trailing odd byte across InputStream.read() chunk boundaries so 16-bit sample
+         * alignment can never drift.
+         */
+        fun pcmBytesToFloatsAligned(
+            bytes: ByteArray,
+            length: Int,
+            carryByte: Byte?
+        ): Pair<FloatArray, Byte?> {
+            val safeLen = length.coerceIn(0, bytes.size)
+            val totalBytes = safeLen + if (carryByte != null) 1 else 0
+            if (totalBytes < 2) {
+                val nextCarry = when {
+                    carryByte != null -> carryByte
+                    safeLen == 1 -> bytes[0]
+                    else -> null
+                }
+                return FloatArray(0) to nextCarry
+            }
+
+            val sampleCount = totalBytes / 2
+            val floats = FloatArray(sampleCount)
+            var srcIdx = 0
+            var outIdx = 0
+
+            if (carryByte != null) {
+                val lo = carryByte.toInt() and 0xFF
+                val hi = bytes[0].toInt()
+                val sample = ((hi shl 8) or lo).toShort()
+                floats[outIdx++] = sample / 32768f
+                srcIdx = 1
+            }
+
+            while (outIdx < sampleCount) {
+                val lo = bytes[srcIdx].toInt() and 0xFF
+                val hi = bytes[srcIdx + 1].toInt()
+                val sample = ((hi shl 8) or lo).toShort()
+                floats[outIdx++] = sample / 32768f
+                srcIdx += 2
+            }
+
+            val nextCarry = if (srcIdx < safeLen) bytes[srcIdx] else null
+            return floats to nextCarry
+        }
 
         fun buildQueueConstraints(settings: DriftSettings): Constraints =
             Constraints.Builder()

@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.drift.recorder.BuildConfig
 import com.drift.recorder.data.DriftSettings
+import com.drift.recorder.data.InputValidator
 
 @Composable
 fun SettingsScreen(
@@ -49,6 +50,7 @@ fun SettingsScreen(
     pendingSyncCount: Int,
     totalBytesFreed: Long,
     heavyModelReady: Boolean,
+    lowRamForHeavy: Boolean,
     isDownloadingHeavy: Boolean,
     heavyProgress: Float,
     heavyStatusText: String?,
@@ -177,6 +179,15 @@ fun SettingsScreen(
                 )
             }
 
+            if (settings.useHeavyAsrModel && lowRamForHeavy) {
+                Text(
+                    text = "Phone RAM is tight for FP16 — Drift will auto-fall back to STD if needed.",
+                    color = DriftColors.BlueInk,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(top = 2.dp, bottom = 2.dp)
+                )
+            }
+
             if (settings.useHeavyAsrModel && !heavyModelReady) {
                 Spacer(Modifier.height(4.dp))
                 if (isDownloadingHeavy) {
@@ -193,14 +204,13 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
                 } else {
-                    if (!heavyStatusText.isNullOrBlank()) {
-                        Text(
-                            text = heavyStatusText,
-                            color = DriftColors.BlueInk,
-                            fontSize = 11.sp,
-                            modifier = Modifier.padding(bottom = 4.dp)
-                        )
-                    }
+                    Text(
+                        text = heavyStatusText?.takeIf { it.isNotBlank() }
+                            ?: "Using STD until Heavy model is downloaded.",
+                        color = DriftColors.BlueInk,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
                     OutlinedButton(
                         onClick = onDownloadHeavyModel,
                         border = BorderStroke(1.dp, DriftColors.InkBlack),
@@ -219,6 +229,7 @@ fun SettingsScreen(
             } else if (heavyModelReady) {
                 OutlinedButton(
                     onClick = onRemoveHeavyModel,
+                    enabled = !isDownloadingHeavy,
                     border = BorderStroke(1.dp, DriftColors.Hairline),
                     shape = RoundedCornerShape(24.dp),
                     modifier = Modifier
@@ -373,6 +384,9 @@ fun SettingsScreen(
         )
 
         AnimatedVisibility(visible = settings.cloudSyncEnabled) {
+            val webhookErr = InputValidator.validateWebhookError(settings.cloudSyncWebhookUrl)
+            val webhookValid = InputValidator.isValidHttpsWebhookUrl(settings.cloudSyncWebhookUrl)
+
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 HelpToggleRow(
                     helpKey = "sync_power",
@@ -396,10 +410,12 @@ fun SettingsScreen(
 
                 OutlinedTextField(
                     value = settings.cloudSyncWebhookUrl,
-                    onValueChange = { url -> onUpdateSettings { it.copy(cloudSyncWebhookUrl = url) } },
+                    onValueChange = { url -> onUpdateSettings { it.copy(cloudSyncWebhookUrl = url.trim()) } },
                     label = { Text("Webhook URL", fontSize = 12.sp) },
                     placeholder = { Text("https://script.google.com/macros/s/.../exec", fontSize = 12.sp) },
                     singleLine = true,
+                    isError = webhookErr != null,
+                    supportingText = webhookErr?.let { err -> { Text(err, fontSize = 11.sp) } },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = DriftColors.InkBlack,
                         unfocusedBorderColor = DriftColors.Hairline
@@ -409,7 +425,7 @@ fun SettingsScreen(
 
                 OutlinedTextField(
                     value = settings.cloudSyncSecret,
-                    onValueChange = { sec -> onUpdateSettings { it.copy(cloudSyncSecret = sec) } },
+                    onValueChange = { sec -> onUpdateSettings { it.copy(cloudSyncSecret = sec.trim()) } },
                     label = { Text("Secret (optional)", fontSize = 12.sp) },
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -422,13 +438,17 @@ fun SettingsScreen(
                 if (settings.cloudSyncWebhookUrl.isNotBlank()) {
                     OutlinedButton(
                         onClick = onSyncNow,
-                        border = BorderStroke(1.dp, DriftColors.InkBlack),
+                        enabled = webhookValid,
+                        border = BorderStroke(
+                            1.dp,
+                            if (webhookValid) DriftColors.InkBlack else DriftColors.Hairline
+                        ),
                         shape = RoundedCornerShape(24.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
                             text = if (pendingSyncCount > 0) "SYNC $pendingSyncCount NOW" else "SYNC NOW",
-                            color = DriftColors.InkBlack,
+                            color = if (webhookValid) DriftColors.InkBlack else DriftColors.InkBlack.copy(alpha = 0.35f),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             letterSpacing = 1.sp

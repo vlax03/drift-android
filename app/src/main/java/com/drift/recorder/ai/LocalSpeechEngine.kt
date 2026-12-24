@@ -132,6 +132,7 @@ class LocalSpeechEngine(private val modelsDir: File) {
 
     private var vad: Vad? = null
     private var recognizer: OfflineRecognizer? = null
+    private var loadedHeavyModel: Boolean = false
     private var speakerExtractor: SpeakerEmbeddingExtractor? = null
     private val liveSpeakerTracker = LiveSpeakerTracker()
 
@@ -160,28 +161,31 @@ class LocalSpeechEngine(private val modelsDir: File) {
     ) = withContext(Dispatchers.Default) {
         initializeVadOnly()
 
-        if (recognizer == null) {
-            val parakeetDir = File(modelsDir, "parakeet")
-            val fp16Dir = File(modelsDir, "parakeet_fp16")
-            val useFp16 = useHeavyAsrModel &&
-                File(fp16Dir, "encoder.fp16.onnx").exists() &&
-                File(fp16Dir, "decoder.fp16.onnx").exists() &&
-                File(fp16Dir, "joiner.fp16.onnx").exists()
+        val parakeetDir = File(modelsDir, "parakeet")
+        val fp16Dir = File(modelsDir, "parakeet_fp16")
+        val wantFp16 = useHeavyAsrModel &&
+            File(fp16Dir, "encoder.fp16.onnx").exists() &&
+            File(fp16Dir, "decoder.fp16.onnx").exists() &&
+            File(fp16Dir, "joiner.fp16.onnx").exists()
 
-            val sttConfig = OfflineRecognizerConfig(
-                modelConfig = OfflineModelConfig(
-                    transducer = OfflineTransducerModelConfig(
-                        encoder = if (useFp16) File(fp16Dir, "encoder.fp16.onnx").absolutePath else File(parakeetDir, "encoder.int8.onnx").absolutePath,
-                        decoder = if (useFp16) File(fp16Dir, "decoder.fp16.onnx").absolutePath else File(parakeetDir, "decoder.int8.onnx").absolutePath,
-                        joiner = if (useFp16) File(fp16Dir, "joiner.fp16.onnx").absolutePath else File(parakeetDir, "joiner.int8.onnx").absolutePath
-                    ),
-                    tokens = File(parakeetDir, "tokens.txt").absolutePath,
-                    modelType = "nemo_transducer",
-                    numThreads = 3,
-                    provider = "cpu"
-                )
-            )
-            recognizer = OfflineRecognizer(assetManager = null, config = sttConfig)
+        if (recognizer != null && loadedHeavyModel != wantFp16) {
+            recognizer?.release()
+            recognizer = null
+        }
+
+        if (recognizer == null) {
+            val loaded = if (wantFp16) {
+                try {
+                    buildRecognizer(parakeetDir, fp16Dir, useFp16 = true) to true
+                } catch (_: Throwable) {
+                    // Graceful fallback to Standard INT8 if device RAM is too tight for FP16
+                    buildRecognizer(parakeetDir, fp16Dir, useFp16 = false) to false
+                }
+            } else {
+                buildRecognizer(parakeetDir, fp16Dir, useFp16 = false) to false
+            }
+            recognizer = loaded.first
+            loadedHeavyModel = loaded.second
         }
 
         if (enableSpeakerId && speakerExtractor == null) {
@@ -294,10 +298,32 @@ class LocalSpeechEngine(private val modelsDir: File) {
         return liveSpeakerTracker.assign(embedding, samples.size)
     }
 
+    private fun buildRecognizer(
+        parakeetDir: File,
+        fp16Dir: File,
+        useFp16: Boolean
+    ): OfflineRecognizer = OfflineRecognizer(
+        assetManager = null,
+        config = OfflineRecognizerConfig(
+            modelConfig = OfflineModelConfig(
+                transducer = OfflineTransducerModelConfig(
+                    encoder = if (useFp16) File(fp16Dir, "encoder.fp16.onnx").absolutePath else File(parakeetDir, "encoder.int8.onnx").absolutePath,
+                    decoder = if (useFp16) File(fp16Dir, "decoder.fp16.onnx").absolutePath else File(parakeetDir, "decoder.int8.onnx").absolutePath,
+                    joiner = if (useFp16) File(fp16Dir, "joiner.fp16.onnx").absolutePath else File(parakeetDir, "joiner.int8.onnx").absolutePath
+                ),
+                tokens = File(parakeetDir, "tokens.txt").absolutePath,
+                modelType = "nemo_transducer",
+                numThreads = 3,
+                provider = "cpu"
+            )
+        )
+    )
+
     fun releaseRecognitionOnly() {
         recognizer?.release()
         speakerExtractor?.release()
         recognizer = null
+        loadedHeavyModel = false
         speakerExtractor = null
     }
 

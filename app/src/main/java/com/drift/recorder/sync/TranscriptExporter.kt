@@ -3,6 +3,7 @@ package com.drift.recorder.sync
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.FileProvider
+import com.drift.recorder.data.InputValidator
 import com.drift.recorder.data.RecordingEntity
 import com.drift.recorder.data.SegmentEntity
 import java.io.File
@@ -70,10 +71,7 @@ object TranscriptExporter {
     fun shareCsvFile(context: Context, recording: RecordingEntity, segments: List<SegmentEntity>) {
         runCatching {
             val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
-            val safeName = recording.title
-                .replace(Regex("[^A-Za-z0-9._-]"), "_")
-                .trim('_')
-                .ifBlank { "drift_transcript" }
+            val safeName = InputValidator.safeExportFilename(recording.title)
             val file = File(exportDir, "$safeName.csv")
             file.writeText(formatAsCsv(recording, segments))
 
@@ -89,8 +87,13 @@ object TranscriptExporter {
         }
     }
 
-    private fun csvEscape(value: String): String {
-        val escaped = value.replace("\"", "\"\"")
+    internal fun csvEscape(value: String): String {
+        val neutralized = if (value.isNotEmpty() && value[0] in charArrayOf('=', '+', '-', '@', '\t', '\r')) {
+            "'$value"
+        } else {
+            value
+        }
+        val escaped = neutralized.replace("\"", "\"\"")
         return "\"$escaped\""
     }
 }

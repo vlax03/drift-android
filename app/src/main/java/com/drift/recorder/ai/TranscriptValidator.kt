@@ -19,6 +19,7 @@ object TranscriptValidator {
         segments: List<SegmentEntity>,
         speechDurationMs: Long
     ): ValidationResult {
+        val safeSpeechMs = speechDurationMs.coerceAtLeast(0L)
         val validTexts = segments
             .map { it.originalText.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("[Switched to ") }
@@ -27,7 +28,7 @@ object TranscriptValidator {
         val speakers = segments.map { it.speakerLabel }.distinct().size.coerceAtLeast(1)
 
         // Short clips (< 2s of detected speech) may be background taps/coughs -> safe to finalize
-        if (speechDurationMs < 2_000L) {
+        if (safeSpeechMs < 2_000L) {
             return ValidationResult(
                 isValid = true,
                 summary = if (words.isEmpty()) {
@@ -42,18 +43,18 @@ object TranscriptValidator {
         if (validTexts.isEmpty() || words.isEmpty()) {
             return ValidationResult(
                 isValid = false,
-                summary = "Validation failed: empty transcript for ${speechDurationMs / 1000}s of speech",
+                summary = "Validation failed: empty transcript for ${safeSpeechMs / 1000}s of speech",
                 failureReason = "EMPTY_TRANSCRIPT_FOR_SPEECH"
             )
         }
 
         // Guard against partial/truncated decode on longer speech recordings
-        if (speechDurationMs >= 15_000L) {
-            val minExpectedWords = (speechDurationMs / 8_000L).toInt().coerceAtLeast(2)
+        if (safeSpeechMs >= 15_000L) {
+            val minExpectedWords = (safeSpeechMs / 8_000L).toInt().coerceAtLeast(2)
             if (words.size < minExpectedWords) {
                 return ValidationResult(
                     isValid = false,
-                    summary = "Validation failed: only ${words.size} words for ${speechDurationMs / 1000}s of speech",
+                    summary = "Validation failed: only ${words.size} words for ${safeSpeechMs / 1000}s of speech",
                     failureReason = "LOW_WORD_COVERAGE"
                 )
             }
@@ -108,15 +109,19 @@ object TranscriptValidator {
             return true
         }
 
-        // 3. Repeated 2-word bigram loop (>= 5 consecutive repeats)
-        if (tokens.size >= 12) {
-            var bigramRun = 1
-            for (i in 2 until tokens.size - 1 step 2) {
-                if (tokens[i] == tokens[i - 2] && tokens[i + 1] == tokens[i - 1]) {
-                    bigramRun += 1
-                    if (bigramRun >= 5) return true
-                } else {
-                    bigramRun = 1
+        // 3. Repeated 2-word bigram loop (>= 5 consecutive repeats) at either even or odd offset
+        if (tokens.size >= 10) {
+            for (offset in 0..1) {
+                var bigramRun = 1
+                var i = offset + 2
+                while (i < tokens.size - 1) {
+                    if (tokens[i] == tokens[i - 2] && tokens[i + 1] == tokens[i - 1]) {
+                        bigramRun += 1
+                        if (bigramRun >= 5) return true
+                    } else {
+                        bigramRun = 1
+                    }
+                    i += 2
                 }
             }
         }

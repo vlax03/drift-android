@@ -1,6 +1,8 @@
 package com.drift.recorder.ai
 
+import android.app.ActivityManager
 import android.content.Context
+import android.os.StatFs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -106,9 +108,28 @@ class ModelDownloader(context: Context) {
         return bytes
     }
 
+    fun availableStorageMb(): Long = runCatching {
+        val stat = StatFs(modelsDir.path)
+        (stat.availableBlocksLong * stat.blockSizeLong) / (1024L * 1024L)
+    }.getOrDefault(Long.MAX_VALUE)
+
+    fun hasRecommendedRamForHeavyModel(context: Context): Boolean = runCatching {
+        val am = context.getSystemService(ActivityManager::class.java) ?: return@runCatching true
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        info.totalMem >= MIN_RECOMMENDED_HEAVY_RAM_BYTES
+    }.getOrDefault(true)
+
     suspend fun downloadMissingModels(
         onProgress: (completedFiles: Int, totalFiles: Int, fileProgress: Float, fileName: String) -> Unit
     ) {
+        if (!areModelsReady()) {
+            cleanupTempFiles()
+            val freeMb = availableStorageMb()
+            check(freeMb >= MIN_REQUIRED_STD_STORAGE_MB) {
+                "Need at least $MIN_REQUIRED_STD_STORAGE_MB MB free storage (only $freeMb MB available)"
+            }
+        }
         downloadAssetList(requiredAssets, onProgress)
         // Reclaim storage from legacy v0.1 / v0.2 model directories on upgrade
         listOf("models", "models_v2").forEach { legacy ->
@@ -122,7 +143,28 @@ class ModelDownloader(context: Context) {
     suspend fun downloadHeavyModel(
         onProgress: (completedFiles: Int, totalFiles: Int, fileProgress: Float, fileName: String) -> Unit
     ) {
+        if (!isHeavyModelReady()) {
+            cleanupTempFiles()
+            val freeMb = availableStorageMb()
+            check(freeMb >= MIN_REQUIRED_HEAVY_STORAGE_MB) {
+                "Need at least $MIN_REQUIRED_HEAVY_STORAGE_MB MB free storage (only $freeMb MB available)"
+            }
+        }
         downloadAssetList(heavyAsrAssets, onProgress)
+    }
+
+    private fun cleanupTempFiles() {
+        runCatching {
+            modelsDir.walkBottomUp()
+                .filter { it.isFile && it.name.endsWith(".tmp") }
+                .forEach { it.delete() }
+        }
+    }
+
+    companion object {
+        const val MIN_REQUIRED_STD_STORAGE_MB = 950L
+        const val MIN_REQUIRED_HEAVY_STORAGE_MB = 1500L
+        const val MIN_RECOMMENDED_HEAVY_RAM_BYTES = 3_500_000_000L
     }
 
     private suspend fun downloadAssetList(

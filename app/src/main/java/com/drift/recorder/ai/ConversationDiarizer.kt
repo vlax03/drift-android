@@ -96,27 +96,12 @@ class ConversationDiarizer(
         // Stage 3: Transcribe every clean / voice-isolated clip with Parakeet TDT 0.6B v2 (FP16 or INT8)
         val parakeetDir = File(modelsDir, "parakeet")
         val fp16Dir = File(modelsDir, "parakeet_fp16")
-        val useFp16 = useHeavyAsrModel &&
+        val wantFp16 = useHeavyAsrModel &&
             File(fp16Dir, "encoder.fp16.onnx").exists() &&
             File(fp16Dir, "decoder.fp16.onnx").exists() &&
             File(fp16Dir, "joiner.fp16.onnx").exists()
 
-        val recognizer = OfflineRecognizer(
-            assetManager = null,
-            config = OfflineRecognizerConfig(
-                modelConfig = OfflineModelConfig(
-                    transducer = OfflineTransducerModelConfig(
-                        encoder = if (useFp16) File(fp16Dir, "encoder.fp16.onnx").absolutePath else File(parakeetDir, "encoder.int8.onnx").absolutePath,
-                        decoder = if (useFp16) File(fp16Dir, "decoder.fp16.onnx").absolutePath else File(parakeetDir, "decoder.int8.onnx").absolutePath,
-                        joiner = if (useFp16) File(fp16Dir, "joiner.fp16.onnx").absolutePath else File(parakeetDir, "joiner.int8.onnx").absolutePath
-                    ),
-                    tokens = File(parakeetDir, "tokens.txt").absolutePath,
-                    modelType = "nemo_transducer",
-                    numThreads = 3,
-                    provider = "cpu"
-                )
-            )
-        )
+        val recognizer = createParakeetRecognizer(parakeetDir, fp16Dir, wantFp16)
 
         val segments = mutableListOf<SegmentEntity>()
         try {
@@ -375,21 +360,67 @@ class ConversationDiarizer(
         return entry.second + delta
     }
 
+    private fun createParakeetRecognizer(
+        parakeetDir: File,
+        fp16Dir: File,
+        wantFp16: Boolean
+    ): OfflineRecognizer {
+        if (wantFp16) {
+            try {
+                return buildParakeetRecognizer(parakeetDir, fp16Dir, useFp16 = true)
+            } catch (_: Throwable) {
+                // Gracefully fall back to Standard INT8 if device RAM is too tight for FP16
+            }
+        }
+        return buildParakeetRecognizer(parakeetDir, fp16Dir, useFp16 = false)
+    }
+
+    private fun buildParakeetRecognizer(
+        parakeetDir: File,
+        fp16Dir: File,
+        useFp16: Boolean
+    ): OfflineRecognizer = OfflineRecognizer(
+        assetManager = null,
+        config = OfflineRecognizerConfig(
+            modelConfig = OfflineModelConfig(
+                transducer = OfflineTransducerModelConfig(
+                    encoder = if (useFp16) File(fp16Dir, "encoder.fp16.onnx").absolutePath else File(parakeetDir, "encoder.int8.onnx").absolutePath,
+                    decoder = if (useFp16) File(fp16Dir, "decoder.fp16.onnx").absolutePath else File(parakeetDir, "decoder.int8.onnx").absolutePath,
+                    joiner = if (useFp16) File(fp16Dir, "joiner.fp16.onnx").absolutePath else File(parakeetDir, "joiner.int8.onnx").absolutePath
+                ),
+                tokens = File(parakeetDir, "tokens.txt").absolutePath,
+                modelType = "nemo_transducer",
+                numThreads = 3,
+                provider = "cpu"
+            )
+        )
+    )
+
     companion object {
         const val SAMPLE_RATE = 16_000
 
         /**
-         * Remaps speaker IDs chronologically (first speaker heard = Speaker 1) and merges
-         * consecutive turns from the same speaker separated by <= maxGapSec when no other
-         * speaker intervenes, keeping turns <= maxTurnSec for peak Moonshine accuracy.
+         * Remaps speaker IDs chronologically (first speaker heard = Speaker 1), filters out
+         * degenerate/NaN/zero-length turns, and merges consecutive turns from the same speaker
+         * separated by <= maxGapSec when no other speaker intervenes.
          */
         fun mergeAdjacentSameSpeakerTurns(
             raw: List<SpeakerTurn>,
             maxGapSec: Float = 0.65f,
             maxTurnSec: Float = 14.0f
         ): List<SpeakerTurn> {
-            if (raw.isEmpty()) return emptyList()
-            val sorted = raw.sortedWith(compareBy<SpeakerTurn> { it.startSec }.thenBy { it.endSec })
+            val valid = raw.filter {
+                it.startSec.isFinite() && it.endSec.isFinite() && it.endSec > it.startSec
+            }.map {
+                it.copy(
+                    startSec = it.startSec.coerceAtLeast(0f),
+                    endSec = it.endSec.coerceAtLeast(0f),
+                    speakerId = it.speakerId.coerceAtLeast(0)
+                )
+            }.filter { it.endSec > it.startSec }
+
+            if (valid.isEmpty()) return emptyList()
+            val sorted = valid.sortedWith(compareBy<SpeakerTurn> { it.startSec }.thenBy { it.endSec })
 
             val remap = linkedMapOf<Int, Int>()
             val normalized = sorted.map { turn ->
@@ -446,7 +477,8 @@ class ConversationDiarizer(
             minSec: Float = 3.2f,
             maxSec: Float = 8.0f
         ): FloatArray? {
-            val targetTurns = turns.filter { it.speakerId == targetSpeakerId }
+            if (audio.isEmpty() || sampleRate <= 0 || minSec <= 0f || maxSec < minSec) return null
+            val targetTurns = turns.filter { it.speakerId == targetSpeakerId && it.endSec > it.startSec }
             if (targetTurns.isEmpty()) return null
             val otherTurns = turns.filter { it.speakerId != targetSpeakerId }
 

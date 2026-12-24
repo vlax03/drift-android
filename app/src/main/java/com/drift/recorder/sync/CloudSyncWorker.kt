@@ -12,6 +12,7 @@ import androidx.work.WorkerParameters
 import com.drift.recorder.data.DriftDatabase
 import com.drift.recorder.data.DriftSettings
 import com.drift.recorder.data.DriftSettingsStore
+import com.drift.recorder.data.InputValidator
 import com.drift.recorder.data.RecordingEntity
 import com.drift.recorder.data.SegmentEntity
 import com.drift.recorder.data.SyncStatus
@@ -55,7 +56,7 @@ class CloudSyncWorker(
             val segments = dao.getSegmentsOnce(rec.id)
             val payload = buildSyncPayload(rec, segments, settings.cloudSyncSecret)
 
-            val ok = postJson(settings.cloudSyncWebhookUrl, payload.toString())
+            val ok = postJson(settings.cloudSyncWebhookUrl.trim(), payload.toString())
             if (ok) {
                 dao.updateSyncStatus(rec.id, SyncStatus.SYNCED, System.currentTimeMillis())
             } else {
@@ -68,6 +69,7 @@ class CloudSyncWorker(
     }
 
     private fun postJson(endpointUrl: String, jsonBody: String): Boolean = runCatching {
+        if (!isValidWebhookUrl(endpointUrl)) return@runCatching false
         val conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             instanceFollowRedirects = false // Handle Google Apps Script 302 redirect cleanly
@@ -85,8 +87,9 @@ class CloudSyncWorker(
                 in 200..299 -> isResponseAccepted(readBodySafely(conn))
                 301, 302, 303, 307, 308 -> {
                     // Google Apps Script Web Apps return 302 after executing doPost(e);
-                    // follow redirect with GET to inspect {"ok":true/false}.
+                    // only follow HTTPS redirects to inspect {"ok":true/false}.
                     val location = conn.getHeaderField("Location") ?: return@runCatching true
+                    if (!isValidWebhookUrl(location)) return@runCatching false
                     val follow = (URL(location).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = 15_000
@@ -113,10 +116,8 @@ class CloudSyncWorker(
         private const val WORK_SYNC = "drift_cloud_sync_queue"
         private val syncMutex = Mutex()
 
-        fun isValidWebhookUrl(url: String): Boolean {
-            val trimmed = url.trim()
-            return trimmed.startsWith("https://") && trimmed.length > 12
-        }
+        fun isValidWebhookUrl(url: String): Boolean =
+            InputValidator.isValidHttpsWebhookUrl(url)
 
         /**
          * Rejects Apps Script / webhook responses that explicitly return `{"ok": false}`

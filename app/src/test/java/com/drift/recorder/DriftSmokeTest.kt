@@ -7,6 +7,7 @@ import com.drift.recorder.ai.LiveSpeakerTracker
 import com.drift.recorder.ai.SpeakerTurn
 import com.drift.recorder.ai.TranscriptValidator
 import com.drift.recorder.data.DriftSettings
+import com.drift.recorder.data.InputValidator
 import com.drift.recorder.data.RecordingEntity
 import com.drift.recorder.data.SegmentEntity
 import com.drift.recorder.sync.CloudSyncWorker
@@ -188,5 +189,120 @@ class DriftSmokeTest {
         assertTrue(CloudSyncWorker.isValidWebhookUrl("https://script.google.com/macros/s/abc/exec"))
         assertTrue(CloudSyncWorker.isResponseAccepted("{\"ok\":true}"))
         assertFalse(CloudSyncWorker.isResponseAccepted("{\"ok\":false,\"error\":\"unauthorized\"}"))
+    }
+
+    @Test
+    fun inputValidatorSanitizesTitlesTagsSpeakersColorsAndWebhooks() {
+        assertEquals("Weekly Sync", InputValidator.sanitizeTitle("  Weekly\n\tSync  ", "Fallback"))
+        assertEquals("Fallback", InputValidator.sanitizeTitle("   \n  ", "Fallback"))
+        assertEquals(InputValidator.MAX_TITLE_LENGTH, InputValidator.sanitizeTitle("A".repeat(120), "F").length)
+        assertNotNull(InputValidator.validateTitleError("   "))
+        assertNotNull(InputValidator.validateTitleError("A".repeat(InputValidator.MAX_TITLE_LENGTH + 1)))
+        assertNull(InputValidator.validateTitleError("Client Call"))
+
+        assertNull(InputValidator.sanitizeTag("   "))
+        assertEquals("Alex", InputValidator.sanitizeTag("  Alex\r\n "))
+        assertEquals(InputValidator.MAX_TAG_LENGTH, InputValidator.sanitizeTag("T".repeat(60))!!.length)
+        assertNotNull(InputValidator.validateTagError("T".repeat(InputValidator.MAX_TAG_LENGTH + 1)))
+        assertNull(InputValidator.validateTagError("Standup"))
+
+        assertEquals("Speaker 1", InputValidator.sanitizeSpeakerName("  ", "Speaker 1"))
+        assertNotNull(InputValidator.validateSpeakerError(""))
+
+        assertEquals("#10B981", InputValidator.normalizeTagColorHex("#10b981"))
+        assertEquals(InputValidator.DEFAULT_TAG_COLOR_HEX, InputValidator.normalizeTagColorHex("not-a-color"))
+        assertEquals(InputValidator.DEFAULT_TAG_COLOR_HEX, InputValidator.normalizeTagColorHex("#12345"))
+
+        // Strict HTTPS webhook checks
+        assertTrue(InputValidator.isValidHttpsWebhookUrl("https://script.google.com/macros/s/abc123/exec"))
+        assertFalse(InputValidator.isValidHttpsWebhookUrl("http://script.google.com/macros/s/abc123/exec"))
+        assertFalse(InputValidator.isValidHttpsWebhookUrl("https://localhost/hook"))
+        assertFalse(InputValidator.isValidHttpsWebhookUrl("https://user:pass@script.google.com/exec"))
+        assertFalse(InputValidator.isValidHttpsWebhookUrl("https://bad host.com/exec"))
+        assertFalse(InputValidator.isValidHttpsWebhookUrl("https:///missing-host"))
+        assertNull(InputValidator.validateWebhookError(""))
+        assertNotNull(InputValidator.validateWebhookError("http://bad.example.com"))
+    }
+
+    @Test
+    fun csvExporterNeutralizesSpreadsheetFormulaInjectionAndLongFilenames() {
+        assertEquals("\"'=SUM(A1:A2)\"", TranscriptExporter.csvEscape("=SUM(A1:A2)"))
+        assertEquals("\"'+1+2\"", TranscriptExporter.csvEscape("+1+2"))
+        assertEquals("\"'-cmd\"", TranscriptExporter.csvEscape("-cmd"))
+        assertEquals("\"'@HYPERLINK\"", TranscriptExporter.csvEscape("@HYPERLINK"))
+        assertEquals("\"Normal text\"", TranscriptExporter.csvEscape("Normal text"))
+
+        val longSafe = InputValidator.safeExportFilename("...///${"A".repeat(120)}///...")
+        assertTrue(longSafe.length <= 64)
+        assertFalse(longSafe.startsWith("."))
+        assertEquals("drift_transcript", InputValidator.safeExportFilename("...///"))
+    }
+
+    @Test
+    fun pcmStreamAlignmentPreservesSamplesAcrossOddByteChunkBoundaries() {
+        // Three 16-bit little-endian samples: 16384 (0.5f), -16384 (-0.5f), 8192 (0.25f)
+        val raw = byteArrayOf(
+            0x00, 0x40,       // +16384
+            0x00, 0xC0.toByte(), // -16384
+            0x00, 0x20        // +8192
+        )
+        // Split across odd-length reads: 3 bytes then 3 bytes
+        val (firstFloats, carry1) = ChargingTranscriptionWorker.pcmBytesToFloatsAligned(
+            bytes = raw.copyOfRange(0, 3),
+            length = 3,
+            carryByte = null
+        )
+        assertEquals(1, firstFloats.size)
+        assertEquals(0.5f, firstFloats[0], 0.001f)
+        assertNotNull(carry1)
+
+        val (secondFloats, carry2) = ChargingTranscriptionWorker.pcmBytesToFloatsAligned(
+            bytes = raw.copyOfRange(3, 6),
+            length = 3,
+            carryByte = carry1
+        )
+        assertEquals(2, secondFloats.size)
+        assertEquals(-0.5f, secondFloats[0], 0.001f)
+        assertEquals(0.25f, secondFloats[1], 0.001f)
+        assertNull(carry2)
+    }
+
+    @Test
+    fun transcriptValidatorCatchesOddAlignedBigramLoopsAndNegativeDuration() {
+        // Odd-aligned bigram loop: "okay" (idx 0) followed by 5x "thank you" (idx 1..10)
+        val oddLoop = listOf(
+            SegmentEntity(1, "rec-loop", 0L, 1_000L, "Speaker 1", "okay thank you thank you thank you thank you thank you")
+        )
+        val res = TranscriptValidator.validate(oddLoop, speechDurationMs = 8_000L)
+        assertFalse(res.isValid)
+        assertEquals("REPETITION_LOOP_DETECTED", res.failureReason)
+
+        // Negative speechDurationMs should not crash or misreport
+        val negRes = TranscriptValidator.validate(emptyList(), speechDurationMs = -5_000L)
+        assertTrue(negRes.isValid)
+    }
+
+    @Test
+    fun diarizerFiltersDegenerateTurnsAndGuardsEmptyReferenceAudio() {
+        val dirtyTurns = listOf(
+            SpeakerTurn(Float.NaN, 2.0f, 0),
+            SpeakerTurn(3.0f, 3.0f, 0),
+            SpeakerTurn(5.0f, 2.0f, 1),
+            SpeakerTurn(-1.0f, 2.5f, 3)
+        )
+        val cleaned = ConversationDiarizer.mergeAdjacentSameSpeakerTurns(dirtyTurns)
+        assertEquals(1, cleaned.size)
+        assertEquals(0.0f, cleaned[0].startSec, 0.001f)
+        assertEquals(2.5f, cleaned[0].endSec, 0.001f)
+        assertEquals(0, cleaned[0].speakerId)
+
+        assertNull(
+            ConversationDiarizer.extractCleanSpeakerReference(
+                audio = FloatArray(0),
+                sampleRate = 16_000,
+                turns = cleaned,
+                targetSpeakerId = 0
+            )
+        )
     }
 }

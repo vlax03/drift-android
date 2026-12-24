@@ -62,6 +62,7 @@ import com.drift.recorder.data.DeviceConditions
 import com.drift.recorder.data.DriftDatabase
 import com.drift.recorder.data.DriftSettings
 import com.drift.recorder.data.DriftSettingsStore
+import com.drift.recorder.data.InputValidator
 import com.drift.recorder.data.RecordingEntity
 import com.drift.recorder.security.CryptoAudioStore
 import com.drift.recorder.sync.CloudSyncWorker
@@ -367,6 +368,14 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         },
+                        onCollapseExpanded = {
+                            if (expandedRecordingId != null) {
+                                if (playback.activeRecordingId == expandedRecordingId) {
+                                    player.stop()
+                                }
+                                expandedRecordingId = null
+                            }
+                        },
                         onDeleteRecording = { rec ->
                             if (expandedRecordingId == rec.id) {
                                 player.stop()
@@ -412,16 +421,22 @@ class MainActivity : ComponentActivity() {
                             requestTranscription(rec.id, rec.title)
                         },
                         onRenameSpeaker = { recId, oldLabel, newLabel ->
-                            lifecycleScope.launch {
-                                db.dao().renameSpeaker(recId, oldLabel, newLabel)
+                            val cleanSpeaker = InputValidator.sanitizeSpeakerName(newLabel, oldLabel)
+                            if (cleanSpeaker != oldLabel) {
+                                lifecycleScope.launch {
+                                    db.dao().renameSpeaker(recId, oldLabel, cleanSpeaker)
+                                }
                             }
                         },
                         onUpdateTitleAndTag = { recId, title, tagLabel, tagColorHex ->
+                            val cleanTitle = InputValidator.sanitizeTitle(title, "Untitled")
+                            val cleanTag = InputValidator.sanitizeTag(tagLabel)
+                            val cleanColor = if (cleanTag != null) {
+                                InputValidator.normalizeTagColorHex(tagColorHex)
+                            } else null
                             lifecycleScope.launch {
-                                if (title.isNotBlank()) {
-                                    db.dao().renameRecording(recId, title)
-                                }
-                                db.dao().updateTag(recId, tagLabel, tagColorHex)
+                                db.dao().renameRecording(recId, cleanTitle)
+                                db.dao().updateTag(recId, cleanTag, cleanColor)
                             }
                         },
                         onShareText = { rec, segs ->
@@ -438,6 +453,7 @@ class MainActivity : ComponentActivity() {
                         pendingSyncCount = pendingSyncCount,
                         totalBytesFreed = totalBytesFreed,
                         heavyModelReady = heavyModelReady,
+                        lowRamForHeavy = remember { !modelDownloader.hasRecommendedRamForHeavyModel(this@MainActivity) },
                         isDownloadingHeavy = isDownloadingHeavy,
                         heavyProgress = heavyProgress,
                         heavyStatusText = heavyStatusText,

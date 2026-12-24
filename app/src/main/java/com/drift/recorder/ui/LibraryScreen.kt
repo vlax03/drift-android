@@ -49,6 +49,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.drift.recorder.audio.PlaybackState
+import com.drift.recorder.data.InputValidator
 import com.drift.recorder.data.RecordingEntity
 import com.drift.recorder.data.SegmentEntity
 import com.drift.recorder.data.SyncStatus
@@ -101,6 +103,7 @@ fun LibraryScreen(
     searchQuery: String,
     onSearchChange: (String) -> Unit,
     onToggleExpandRecording: (RecordingEntity) -> Unit,
+    onCollapseExpanded: () -> Unit,
     onDeleteRecording: (RecordingEntity) -> Unit,
     onDeleteAudioOnly: (RecordingEntity) -> Unit,
     onTogglePlay: (RecordingEntity) -> Unit,
@@ -147,7 +150,15 @@ fun LibraryScreen(
         else recordings.filter { it.tagLabel?.trim().equals(activeTagFilter, ignoreCase = true) }
     }
 
+    // If a tag filter or search hides the currently expanded recording, collapse it & stop hidden audio
+    LaunchedEffect(displayedRecordings, expandedRecordingId) {
+        if (expandedRecordingId != null && displayedRecordings.none { it.id == expandedRecordingId }) {
+            onCollapseExpanded()
+        }
+    }
+
     renameTarget?.let { (recordingId, oldLabel) ->
+        val speakerErr = InputValidator.validateSpeakerError(renameInput)
         AlertDialog(
             onDismissRequest = { renameTarget = null },
             containerColor = DriftColors.CanvasWhite,
@@ -160,24 +171,33 @@ fun LibraryScreen(
                 )
             },
             text = {
-                OutlinedTextField(
-                    value = renameInput,
-                    onValueChange = { renameInput = it },
-                    singleLine = true,
-                    placeholder = { Text("Name") }
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    OutlinedTextField(
+                        value = renameInput,
+                        onValueChange = { if (it.length <= InputValidator.MAX_SPEAKER_LENGTH + 5) renameInput = it },
+                        singleLine = true,
+                        isError = speakerErr != null,
+                        placeholder = { Text("Name") },
+                        supportingText = speakerErr?.let { err -> { Text(err, fontSize = 11.sp) } }
+                    )
+                }
             },
             confirmButton = {
                 TextButton(
+                    enabled = speakerErr == null,
                     onClick = {
-                        val cleaned = renameInput.trim()
-                        if (cleaned.isNotEmpty() && cleaned != oldLabel) {
+                        val cleaned = InputValidator.sanitizeSpeakerName(renameInput, oldLabel)
+                        if (cleaned != oldLabel) {
                             onRenameSpeaker(recordingId, oldLabel, cleaned)
                         }
                         renameTarget = null
                     }
                 ) {
-                    Text("SAVE", color = DriftColors.BlueInk, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "SAVE",
+                        color = if (speakerErr == null) DriftColors.BlueInk else DriftColors.InkBlack.copy(alpha = 0.35f),
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             },
             dismissButton = {
@@ -189,6 +209,10 @@ fun LibraryScreen(
     }
 
     editTarget?.let { rec ->
+        val titleErr = InputValidator.validateTitleError(editTitleInput)
+        val tagErr = InputValidator.validateTagError(editTagInput)
+        val canSave = titleErr == null && tagErr == null
+
         AlertDialog(
             onDismissRequest = { editTarget = null },
             containerColor = DriftColors.CanvasWhite,
@@ -201,12 +225,14 @@ fun LibraryScreen(
                 )
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = editTitleInput,
-                        onValueChange = { editTitleInput = it },
+                        onValueChange = { if (it.length <= InputValidator.MAX_TITLE_LENGTH + 10) editTitleInput = it },
                         label = { Text("Title", fontSize = 12.sp) },
                         singleLine = true,
+                        isError = titleErr != null,
+                        supportingText = titleErr?.let { err -> { Text(err, fontSize = 11.sp) } },
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = DriftColors.InkBlack,
                             unfocusedBorderColor = DriftColors.Hairline,
@@ -218,10 +244,12 @@ fun LibraryScreen(
 
                     OutlinedTextField(
                         value = editTagInput,
-                        onValueChange = { editTagInput = it },
+                        onValueChange = { if (it.length <= InputValidator.MAX_TAG_LENGTH + 8) editTagInput = it },
                         label = { Text("Tag (optional)", fontSize = 12.sp) },
                         placeholder = { Text("e.g. Alex, Standup, Client", fontSize = 13.sp) },
                         singleLine = true,
+                        isError = tagErr != null,
+                        supportingText = tagErr?.let { err -> { Text(err, fontSize = 11.sp) } },
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = DriftColors.InkBlack,
                             unfocusedBorderColor = DriftColors.Hairline,
@@ -306,15 +334,22 @@ fun LibraryScreen(
             },
             confirmButton = {
                 TextButton(
+                    enabled = canSave,
                     onClick = {
-                        val cleanedTitle = editTitleInput.trim().ifEmpty { rec.title }
-                        val cleanedTag = editTagInput.trim().takeIf { it.isNotEmpty() }
-                        val cleanedColor = if (cleanedTag != null) editTagColorHex else null
+                        val cleanedTitle = InputValidator.sanitizeTitle(editTitleInput, rec.title)
+                        val cleanedTag = InputValidator.sanitizeTag(editTagInput)
+                        val cleanedColor = if (cleanedTag != null) {
+                            InputValidator.normalizeTagColorHex(editTagColorHex)
+                        } else null
                         onUpdateTitleAndTag(rec.id, cleanedTitle, cleanedTag, cleanedColor)
                         editTarget = null
                     }
                 ) {
-                    Text("SAVE", color = DriftColors.BlueInk, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = "SAVE",
+                        color = if (canSave) DriftColors.BlueInk else DriftColors.InkBlack.copy(alpha = 0.35f),
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             },
             dismissButton = {

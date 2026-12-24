@@ -54,6 +54,12 @@ class EncryptedPcmPlayer(private val cryptoStore: CryptoAudioStore) {
                 val ch = runCatching { cryptoStore.openSeekableDecryptedChannel(recordingId) }.getOrNull()
                     ?: return@withLock
 
+                val channelSize = runCatching { ch.size() }.getOrDefault(0L)
+                if (channelSize < 2L) {
+                    runCatching { ch.close() }
+                    return@withLock
+                }
+
                 val minBuf = AudioTrack.getMinBufferSize(
                     16_000,
                     AudioFormat.CHANNEL_OUT_MONO,
@@ -88,7 +94,7 @@ class EncryptedPcmPlayer(private val cryptoStore: CryptoAudioStore) {
 
                 channel = ch
                 track = audioTrack
-                val channelMs = runCatching { ch.size() / bytesPerMs }.getOrDefault(0L)
+                val channelMs = channelSize / bytesPerMs
                 val totalMs = if (channelMs > 0L) channelMs else durationMs.coerceAtLeast(0L)
                 val clampedStart = startMs.coerceIn(0L, totalMs)
                 _state.value = PlaybackState(
@@ -146,7 +152,7 @@ class EncryptedPcmPlayer(private val cryptoStore: CryptoAudioStore) {
         // Align to 2-byte PCM sample boundary
         val byteOffset = (ms * bytesPerMs) and -2L
         runCatching {
-            val size = channel?.size() ?: 0L
+            val size = (channel?.size() ?: 0L) and -2L
             channel?.position(byteOffset.coerceAtMost(size))
         }
     }
@@ -172,10 +178,12 @@ class EncryptedPcmPlayer(private val cryptoStore: CryptoAudioStore) {
                     runCatching { activeTrack.pause() }
                     break
                 }
+                val evenBytes = read and -2
+                if (evenBytes <= 0) continue
                 buf.flip()
-                buf.get(pcmBytes, 0, read)
+                buf.get(pcmBytes, 0, evenBytes)
                 val written = runCatching {
-                    activeTrack.write(pcmBytes, 0, read, AudioTrack.WRITE_BLOCKING)
+                    activeTrack.write(pcmBytes, 0, evenBytes, AudioTrack.WRITE_BLOCKING)
                 }.getOrDefault(-1)
                 if (written < 0) break
 
