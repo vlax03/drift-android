@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.drift.recorder.ai.ChargingTranscriptionWorker
+import com.drift.recorder.ai.LocalMeetingSummarizer
 import com.drift.recorder.ai.ModelDownloader
 import com.drift.recorder.audio.AudioCuePlayer
 import com.drift.recorder.audio.CaptureService
@@ -64,8 +65,10 @@ import com.drift.recorder.data.DriftSettings
 import com.drift.recorder.data.DriftSettingsStore
 import com.drift.recorder.data.InputValidator
 import com.drift.recorder.data.RecordingEntity
+import com.drift.recorder.data.SyncStatus
 import com.drift.recorder.security.CryptoAudioStore
 import com.drift.recorder.sync.CloudSyncWorker
+import com.drift.recorder.sync.LaptopBridgeServer
 import com.drift.recorder.sync.TranscriptExporter
 import com.drift.recorder.ui.CaptureScreen
 import com.drift.recorder.ui.DriftColors
@@ -73,11 +76,13 @@ import com.drift.recorder.ui.LibraryScreen
 import com.drift.recorder.ui.SettingsScreen
 import com.drift.recorder.update.AppUpdater
 import com.drift.recorder.update.ReleaseInfo
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private data class PendingTranscribePrompt(
     val recordingId: String?,
@@ -99,6 +104,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var player: EncryptedPcmPlayer
     private lateinit var modelDownloader: ModelDownloader
     private lateinit var appUpdater: AppUpdater
+    private lateinit var laptopBridge: LaptopBridgeServer
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -145,6 +151,7 @@ class MainActivity : ComponentActivity() {
         player = EncryptedPcmPlayer(this, cryptoStore)
         modelDownloader = ModelDownloader(this)
         appUpdater = AppUpdater(this)
+        laptopBridge = LaptopBridgeServer(this)
 
         val serviceIntent = Intent(this, CaptureService::class.java)
         isServiceBound = bindService(serviceIntent, connection, Context.BIND_AUTO_CREATE)
@@ -179,10 +186,12 @@ class MainActivity : ComponentActivity() {
         val capture by serviceState.collectAsState()
         val playback by player.state.collectAsState()
         val settings by settingsStore.settings.collectAsState()
+        val laptopBridgeState by laptopBridge.state.collectAsState()
 
         val pendingChargeCount by db.dao().observePendingCount().collectAsState(initial = 0)
         val pendingSyncCount by db.dao().observePendingSyncCount().collectAsState(initial = 0)
         val totalBytesFreed by db.dao().observeTotalBytesFreed().collectAsState(initial = 0L)
+        val recordingSpeakers by db.dao().observeRecordingSpeakers().collectAsState(initial = emptyList())
 
         fun prepareStandardModels() {
             if (isDownloadingModels || modelsReady) return
@@ -237,12 +246,48 @@ class MainActivity : ComponentActivity() {
             expandedRecording?.let { db.dao().observeSegments(it.id) } ?: flowOf(emptyList())
         }.collectAsState(initial = emptyList())
 
+        val expandedSummary by remember(expandedRecording?.id) {
+            expandedRecording?.let { db.dao().observeSummary(it.id) } ?: flowOf(null)
+        }.collectAsState(initial = null)
+
+        val expandedActionItems by remember(expandedRecording?.id) {
+            expandedRecording?.let { db.dao().observeActionItems(it.id) } ?: flowOf(emptyList())
+        }.collectAsState(initial = emptyList())
+
+        fun markPendingSyncIfEnabled(recordingId: String) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                db.dao().updateSyncStatus(recordingId, SyncStatus.PENDING_SYNC, null)
+                val current = settingsStore.current
+                if (current.cloudSyncEnabled && CloudSyncWorker.isValidWebhookUrl(current.cloudSyncWebhookUrl)) {
+                    CloudSyncWorker.schedule(this@MainActivity, current)
+                }
+            }
+        }
+
+        fun summarizeRecordingLocally(rec: RecordingEntity) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                val segs = db.dao().getSegmentsOnce(rec.id)
+                if (segs.isEmpty()) return@launch
+                val res = LocalMeetingSummarizer.summarize(rec, segs)
+                db.dao().upsertSummary(res.summary)
+                db.dao().deleteActionItemsForRecording(rec.id)
+                if (res.actionItems.isNotEmpty()) {
+                    db.dao().insertActionItems(res.actionItems)
+                }
+                db.dao().updateSyncStatus(rec.id, SyncStatus.PENDING_SYNC, null)
+                val current = settingsStore.current
+                if (current.cloudSyncEnabled && CloudSyncWorker.isValidWebhookUrl(current.cloudSyncWebhookUrl)) {
+                    CloudSyncWorker.schedule(this@MainActivity, current)
+                }
+            }
+        }
+
         fun applySettingsUpdate(transform: (DriftSettings) -> DriftSettings) {
             settingsStore.update(transform)
             val updated = settingsStore.current
             CloudSyncWorker.schedule(this@MainActivity, updated)
-            if (updated.transcribeOnlyWhenCharging && pendingChargeCount > 0) {
-                ChargingTranscriptionWorker.scheduleWhenCharging(this@MainActivity, updated)
+            if (updated.autoTranscribeAfterCapture && pendingChargeCount > 0) {
+                ChargingTranscriptionWorker.scheduleQueue(this@MainActivity, updated, replaceExisting = true)
             }
         }
 
@@ -255,15 +300,9 @@ class MainActivity : ComponentActivity() {
             val cond = DeviceConditionChecker.check(this@MainActivity)
             val current = settingsStore.current
             val needsPowerChoice = !cond.isCharging && current.transcribeOnlyWhenCharging
-            val needsWifiChoice = !cond.isOnWifi && (
-                current.transcribeOnlyOnWifi ||
-                    (current.cloudSyncEnabled && current.syncWifiOnly)
-                )
-            val needsSyncPowerChoice = !cond.isCharging && current.cloudSyncEnabled && current.syncRequireCharging
-            val notConfiguredForAutoPowerWifi = (!current.transcribeOnlyWhenCharging || !current.transcribeOnlyOnWifi) &&
-                (!cond.isCharging || !cond.isOnWifi)
+            val needsWifiChoice = !cond.isOnWifi && current.transcribeOnlyOnWifi
 
-            if (needsPowerChoice || needsWifiChoice || needsSyncPowerChoice || notConfiguredForAutoPowerWifi) {
+            if (needsPowerChoice || needsWifiChoice) {
                 transcribePrompt = PendingTranscribePrompt(
                     recordingId = recordingId,
                     title = title,
@@ -394,8 +433,11 @@ class MainActivity : ComponentActivity() {
 
                     1 -> LibraryScreen(
                         recordings = recordings,
+                        recordingSpeakers = recordingSpeakers,
                         expandedRecordingId = expandedRecordingId,
                         expandedSegments = expandedSegments,
+                        expandedSummary = expandedSummary,
+                        expandedActionItems = expandedActionItems,
                         playback = playback,
                         searchQuery = searchQuery,
                         onSearchChange = { searchQuery = it },
@@ -465,11 +507,32 @@ class MainActivity : ComponentActivity() {
                         onTranscribeRecording = { rec ->
                             requestTranscription(rec.id, rec.title)
                         },
+                        onSummarizeRecording = { rec ->
+                            summarizeRecordingLocally(rec)
+                        },
+                        onToggleActionItem = { recId, itemId, completed ->
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                db.dao().setActionItemCompleted(itemId, completed)
+                                markPendingSyncIfEnabled(recId)
+                            }
+                        },
                         onRenameSpeaker = { recId, oldLabel, newLabel ->
                             val cleanSpeaker = InputValidator.sanitizeSpeakerName(newLabel, oldLabel)
                             if (cleanSpeaker != oldLabel) {
-                                lifecycleScope.launch {
+                                lifecycleScope.launch(Dispatchers.IO) {
                                     db.dao().renameSpeaker(recId, oldLabel, cleanSpeaker)
+                                    db.dao().renameActionItemOwner(recId, oldLabel, cleanSpeaker)
+                                    // Refresh local summary if one already exists so real names appear everywhere
+                                    val rec = db.dao().getRecordingById(recId)
+                                    val existingSummary = db.dao().getSummaryOnce(recId)
+                                    if (rec != null && existingSummary != null) {
+                                        val segs = db.dao().getSegmentsOnce(recId)
+                                        if (segs.isNotEmpty()) {
+                                            val updatedSum = LocalMeetingSummarizer.summarize(rec, segs)
+                                            db.dao().upsertSummary(updatedSum.summary)
+                                        }
+                                    }
+                                    markPendingSyncIfEnabled(recId)
                                 }
                             }
                         },
@@ -479,16 +542,43 @@ class MainActivity : ComponentActivity() {
                             val cleanColor = if (cleanTag != null) {
                                 InputValidator.normalizeTagColorHex(tagColorHex)
                             } else null
-                            lifecycleScope.launch {
+                            lifecycleScope.launch(Dispatchers.IO) {
                                 db.dao().renameRecording(recId, cleanTitle)
                                 db.dao().updateTag(recId, cleanTag, cleanColor)
+                                markPendingSyncIfEnabled(recId)
                             }
                         },
-                        onShareText = { rec, segs ->
-                            TranscriptExporter.shareText(this@MainActivity, rec, segs)
+                        onShareText = { rec, segs, sum, acts ->
+                            TranscriptExporter.shareText(this@MainActivity, rec, segs, sum, acts)
+                        },
+                        onShareSummaryMarkdown = { rec, sum, acts ->
+                            TranscriptExporter.shareSummaryMarkdown(this@MainActivity, rec, sum, acts)
+                        },
+                        onShareAiPromptPack = { rec, segs, sum, acts ->
+                            TranscriptExporter.shareAiPromptPack(this@MainActivity, rec, segs, sum, acts)
                         },
                         onExportCsv = { rec, segs ->
                             TranscriptExporter.shareCsvFile(this@MainActivity, rec, segs)
+                        },
+                        onExportFilteredBatchCsv = { filteredRecs ->
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                val summariesById = db.dao().getAllSummariesOnce().associateBy { it.recordingId }
+                                val actionsByRec = db.dao().getAllActionItemsOnce().groupBy { it.recordingId }
+                                val csv = TranscriptExporter.formatMeetingsSummaryCsv(
+                                    recordings = filteredRecs,
+                                    summariesById = summariesById,
+                                    actionsByRecordingId = actionsByRec
+                                )
+                                withContext(Dispatchers.Main) {
+                                    TranscriptExporter.shareCsvContent(
+                                        context = this@MainActivity,
+                                        fileBaseName = "drift_meetings_summary",
+                                        subject = "Drift Meetings Summary (${filteredRecs.size})",
+                                        csvContent = csv,
+                                        chooserTitle = "Export Filtered Meetings CSV"
+                                    )
+                                }
+                            }
                         }
                     )
 
@@ -497,6 +587,7 @@ class MainActivity : ComponentActivity() {
                         pendingChargeCount = pendingChargeCount,
                         pendingSyncCount = pendingSyncCount,
                         totalBytesFreed = totalBytesFreed,
+                        laptopBridge = laptopBridgeState,
                         onUpdateSettings = ::applySettingsUpdate,
                         onTranscribeNow = {
                             requestTranscription(null, "$pendingChargeCount pending recordings")
@@ -510,6 +601,9 @@ class MainActivity : ComponentActivity() {
                                 delay(350L)
                                 AudioCuePlayer.playDong()
                             }
+                        },
+                        onToggleLaptopBridge = { enable ->
+                            if (enable) laptopBridge.start() else laptopBridge.stop()
                         }
                     )
                 }
@@ -556,9 +650,7 @@ class MainActivity : ComponentActivity() {
         val cond = prompt.conditions
         val powerAllowed = cond.isCharging || !settings.transcribeOnlyWhenCharging
         val wifiAllowed = cond.isOnWifi || !settings.transcribeOnlyOnWifi
-        val syncPowerOk = !settings.cloudSyncEnabled || cond.isCharging || !settings.syncRequireCharging
-        val syncWifiOk = !settings.cloudSyncEnabled || cond.isOnWifi || !settings.syncWifiOnly
-        val readyToStart = powerAllowed && wifiAllowed && syncPowerOk && syncWifiOk
+        val readyToStart = powerAllowed && wifiAllowed
 
         AlertDialog(
             onDismissRequest = onDismiss,
@@ -574,7 +666,7 @@ class MainActivity : ComponentActivity() {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "${prompt.title}\n${if (cond.isCharging) "Plugged in" else "On battery"} · ${if (cond.isOnWifi) "Wi-Fi" else "No Wi-Fi"}",
+                        text = "${prompt.title}\n${if (cond.isCharging) "Plugged in" else "On battery"} · ${if (cond.isOnWifi) "Wi-Fi" else "Cellular / Offline"}",
                         color = DriftColors.BlueInk,
                         fontSize = 12.sp,
                         lineHeight = 17.sp
@@ -592,30 +684,10 @@ class MainActivity : ComponentActivity() {
 
                     if (!cond.isOnWifi) {
                         RequirementToggleRow(
-                            title = "Allow transcription without Wi-Fi",
+                            title = "Allow transcription on cellular / offline",
                             allowed = !settings.transcribeOnlyOnWifi,
                             onAllowedChange = { allow ->
                                 onUpdateSettings { it.copy(transcribeOnlyOnWifi = !allow) }
-                            }
-                        )
-                    }
-
-                    if (settings.cloudSyncEnabled && !cond.isCharging) {
-                        RequirementToggleRow(
-                            title = "Allow cloud sync on battery",
-                            allowed = !settings.syncRequireCharging,
-                            onAllowedChange = { allow ->
-                                onUpdateSettings { it.copy(syncRequireCharging = !allow) }
-                            }
-                        )
-                    }
-
-                    if (settings.cloudSyncEnabled && !cond.isOnWifi) {
-                        RequirementToggleRow(
-                            title = "Allow cellular / SIM sync",
-                            allowed = !settings.syncWifiOnly,
-                            onAllowedChange = { allow ->
-                                onUpdateSettings { it.copy(syncWifiOnly = !allow) }
                             }
                         )
                     }
@@ -740,6 +812,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         stateCollectJob?.cancel()
+        laptopBridge.stop()
         player.release()
         if (isServiceBound) {
             isServiceBound = false

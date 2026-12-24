@@ -6,8 +6,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 data class DriftSettings(
-    val transcribeOnlyWhenCharging: Boolean = true,
+    /** Default ON: automatically starts local transcription right after a recording finishes. */
+    val autoTranscribeAfterCapture: Boolean = true,
+    /** Default OFF: allow transcription on battery power (opt-in to restrict to charging only). */
+    val transcribeOnlyWhenCharging: Boolean = false,
+    /** Default OFF: allow transcription on cellular data or offline (opt-in to restrict to Wi-Fi). */
     val transcribeOnlyOnWifi: Boolean = false,
+    /** Default ON: automatically generates local summary, action items, and deadlines after transcription. */
+    val autoSummarizeAfterTranscript: Boolean = true,
     /** Default OFF: keep original audio files until the user manually deletes them in Library. */
     val autoDeleteAudioAfterValidation: Boolean = false,
     val trimSilenceDuringCapture: Boolean = true,
@@ -21,7 +27,7 @@ data class DriftSettings(
     val cloudSyncEnabled: Boolean = false,
     val cloudSyncWebhookUrl: String = "",
     val cloudSyncSecret: String = "",
-    val syncRequireCharging: Boolean = true,
+    val syncRequireCharging: Boolean = false,
     val syncWifiOnly: Boolean = true
 )
 
@@ -32,14 +38,30 @@ class DriftSettingsStore(context: Context) {
         Context.MODE_PRIVATE
     )
 
+    init {
+        // One-time migration for installs upgrading from v0.4.x where charging-only was forced ON by default
+        if (!prefs.getBoolean(KEY_V5_AUTO_TRANSCRIBE_MIGRATED, false)) {
+            prefs.edit()
+                .putBoolean(KEY_AUTO_TRANSCRIBE, true)
+                .putBoolean(KEY_CHARGING_ONLY, false)
+                .putBoolean(KEY_TRANSCRIBE_WIFI_ONLY, false)
+                .putBoolean(KEY_AUTO_SUMMARIZE, true)
+                .putBoolean(KEY_SYNC_REQUIRE_CHARGING, false)
+                .putBoolean(KEY_V5_AUTO_TRANSCRIBE_MIGRATED, true)
+                .apply()
+        }
+    }
+
     private val _settings = MutableStateFlow(readSettings())
     val settings: StateFlow<DriftSettings> = _settings.asStateFlow()
 
     val current: DriftSettings get() = _settings.value
 
     private fun readSettings(): DriftSettings = DriftSettings(
-        transcribeOnlyWhenCharging = prefs.getBoolean(KEY_CHARGING_ONLY, true),
+        autoTranscribeAfterCapture = prefs.getBoolean(KEY_AUTO_TRANSCRIBE, true),
+        transcribeOnlyWhenCharging = prefs.getBoolean(KEY_CHARGING_ONLY, false),
         transcribeOnlyOnWifi = prefs.getBoolean(KEY_TRANSCRIBE_WIFI_ONLY, false),
+        autoSummarizeAfterTranscript = prefs.getBoolean(KEY_AUTO_SUMMARIZE, true),
         autoDeleteAudioAfterValidation = prefs.getBoolean(KEY_AUTO_DELETE, false),
         trimSilenceDuringCapture = prefs.getBoolean(KEY_TRIM_SILENCE, true),
         audioCuesEnabled = prefs.getBoolean(KEY_AUDIO_CUES, true),
@@ -50,15 +72,17 @@ class DriftSettingsStore(context: Context) {
         cloudSyncEnabled = prefs.getBoolean(KEY_CLOUD_SYNC_ENABLED, false),
         cloudSyncWebhookUrl = prefs.getString(KEY_CLOUD_WEBHOOK_URL, "") ?: "",
         cloudSyncSecret = prefs.getString(KEY_CLOUD_SECRET, "") ?: "",
-        syncRequireCharging = prefs.getBoolean(KEY_SYNC_REQUIRE_CHARGING, true),
+        syncRequireCharging = prefs.getBoolean(KEY_SYNC_REQUIRE_CHARGING, false),
         syncWifiOnly = prefs.getBoolean(KEY_SYNC_WIFI_ONLY, true)
     )
 
     fun update(transform: (DriftSettings) -> DriftSettings) {
         val next = transform(_settings.value)
         prefs.edit()
+            .putBoolean(KEY_AUTO_TRANSCRIBE, next.autoTranscribeAfterCapture)
             .putBoolean(KEY_CHARGING_ONLY, next.transcribeOnlyWhenCharging)
             .putBoolean(KEY_TRANSCRIBE_WIFI_ONLY, next.transcribeOnlyOnWifi)
+            .putBoolean(KEY_AUTO_SUMMARIZE, next.autoSummarizeAfterTranscript)
             .putBoolean(KEY_AUTO_DELETE, next.autoDeleteAudioAfterValidation)
             .putBoolean(KEY_TRIM_SILENCE, next.trimSilenceDuringCapture)
             .putBoolean(KEY_AUDIO_CUES, next.audioCuesEnabled)
@@ -76,8 +100,11 @@ class DriftSettingsStore(context: Context) {
     }
 
     companion object {
+        private const val KEY_V5_AUTO_TRANSCRIBE_MIGRATED = "v5_auto_transcribe_defaults_migrated"
+        private const val KEY_AUTO_TRANSCRIBE = "auto_transcribe_after_capture"
         private const val KEY_CHARGING_ONLY = "transcribe_only_when_charging"
         private const val KEY_TRANSCRIBE_WIFI_ONLY = "transcribe_only_on_wifi"
+        private const val KEY_AUTO_SUMMARIZE = "auto_summarize_after_transcript"
         private const val KEY_AUTO_DELETE = "auto_delete_audio_after_validation"
         private const val KEY_TRIM_SILENCE = "trim_silence_during_capture"
         private const val KEY_AUDIO_CUES = "audio_cues_enabled"

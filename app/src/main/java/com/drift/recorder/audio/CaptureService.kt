@@ -275,7 +275,11 @@ class CaptureService : Service() {
         val currentSettings = settingsStore.current
         val chargeOnly = currentSettings.transcribeOnlyWhenCharging
         promoteForeground(
-            text = if (chargeOnly) "Recording · Transcribes when plugged in" else "Listening & transcribing locally...",
+            text = when {
+                !currentSettings.autoTranscribeAfterCapture -> "Recording locally..."
+                chargeOnly -> "Recording · Transcribes when plugged in"
+                else -> "Recording · Auto-transcribes when finished"
+            },
             isPaused = false
         )
 
@@ -345,47 +349,18 @@ class CaptureService : Service() {
                     )
                 )
 
-                if (chargeOnly) {
-                    // All-day mode: load ONLY 640 KB Silero VAD; keep Parakeet + Speaker models unloaded!
-                    speechEngine.initializeVadOnly()
-                    speechEngine.resetSessionState(currentSettings.expectedSpeakers)
-                    _state.update { it.copy(statusNote = null) }
-                } else {
-                    speechEngine.initializeRecognition(
-                        enableSpeakerId = currentSettings.speakerIdEnabled,
-                        useHeavyAsrModel = currentSettings.useHeavyAsrModel
-                    )
-                    speechEngine.resetSessionState(currentSettings.expectedSpeakers)
-                    _state.update { it.copy(statusNote = null) }
-
-                    sttJob = serviceScope.launch {
-                        for (utterance in utteranceQueue) {
-                            val chunk = speechEngine.transcribeUtterance(
-                                utterance = utterance,
-                                enableSpeakerId = settingsStore.current.speakerIdEnabled
-                            ) ?: continue
-
-                            _state.update { it.copy(chunks = it.chunks + chunk) }
-                            dao.insertSegment(
-                                SegmentEntity(
-                                    recordingId = sessionId,
-                                    timestampMs = chunk.timestampMs,
-                                    wallClockMs = chunk.wallClockMs,
-                                    speakerLabel = chunk.speakerLabel,
-                                    originalText = chunk.originalText,
-                                    isOverlapping = chunk.isOverlapping
-                                )
-                            )
-                        }
-                    }
-                }
+                // Always keep active capture ultra-lightweight (640 KB Silero VAD only), then run
+                // full Pyannote + ERes2Net + VoxLock + Parakeet transcription right after capture ends.
+                speechEngine.initializeVadOnly()
+                speechEngine.resetSessionState(currentSettings.expectedSpeakers)
+                _state.update { it.copy(statusNote = null) }
 
                 val (_, encryptedStream) = cryptoStore.openEncryptedOutput(sessionId)
                 try {
                     speechSavedMs = runCaptureLoop(
                         sessionId = sessionId,
                         startTime = startTime,
-                        chargeOnly = chargeOnly,
+                        chargeOnly = true,
                         trimSilence = currentSettings.trimSilenceDuringCapture,
                         encryptedOut = encryptedStream,
                         timelineEntries = timelineEntries,
@@ -394,10 +369,6 @@ class CaptureService : Service() {
                 } finally {
                     withContext(NonCancellable) {
                         val totalElapsed = _state.value.elapsedMs
-                        if (!chargeOnly) {
-                            speechEngine.flushVad(speechSavedMs, System.currentTimeMillis())
-                                .forEach { utteranceQueue.trySend(it) }
-                        }
                         utteranceQueue.close()
                         runCatching { sttJob?.join() }
                         runCatching {
@@ -408,25 +379,18 @@ class CaptureService : Service() {
                         inputRouter.releaseRouting()
                         releaseFocusAndWakeLock()
 
-                        if (chargeOnly) {
-                            dao.finalizeCapture(
-                                id = sessionId,
-                                durationMs = totalElapsed,
-                                speechDurationMs = speechSavedMs,
-                                status = TranscriptionStatus.PENDING_CHARGE
-                            )
-                            ChargingTranscriptionWorker.scheduleWhenCharging(applicationContext, settingsStore.current)
-                            _state.update { it.copy(statusNote = null) }
-                        } else {
-                            dao.finalizeCapture(
-                                id = sessionId,
-                                durationMs = totalElapsed,
-                                speechDurationMs = speechSavedMs,
-                                status = TranscriptionStatus.TRANSCRIBING
-                            )
-                            speechEngine.releaseRecognitionOnly()
-                            validateAndCleanLiveSession(sessionId, speechSavedMs, totalElapsed)
+                        dao.finalizeCapture(
+                            id = sessionId,
+                            durationMs = totalElapsed,
+                            speechDurationMs = speechSavedMs,
+                            status = TranscriptionStatus.PENDING_CHARGE
+                        )
+
+                        val latestSettings = settingsStore.current
+                        if (latestSettings.autoTranscribeAfterCapture) {
+                            ChargingTranscriptionWorker.scheduleQueue(applicationContext, latestSettings)
                         }
+                        _state.update { it.copy(statusNote = null) }
                     }
                 }
 

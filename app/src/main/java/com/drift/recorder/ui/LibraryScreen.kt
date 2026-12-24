@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
@@ -40,9 +41,12 @@ import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -63,12 +67,17 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.drift.recorder.ai.LocalMeetingSummarizer
 import com.drift.recorder.audio.PlaybackState
+import com.drift.recorder.data.ActionItemEntity
 import com.drift.recorder.data.InputValidator
+import com.drift.recorder.data.MeetingSummaryEntity
 import com.drift.recorder.data.RecordingEntity
+import com.drift.recorder.data.RecordingSpeakerRow
 import com.drift.recorder.data.SegmentEntity
 import com.drift.recorder.data.SyncStatus
 import com.drift.recorder.data.TranscriptionStatus
@@ -88,6 +97,12 @@ private val TagPalette = listOf(
     TagSwatch("Slate", "#64748B")
 )
 
+private enum class DateRangeFilter(val label: String, val days: Int?) {
+    ALL("ALL DATES", null),
+    WEEK("7D", 7),
+    MONTH("30D", 30)
+}
+
 private fun parseTagColor(hex: String?): Color {
     if (hex.isNullOrBlank()) return DriftColors.AcousticBlue
     return runCatching { Color(android.graphics.Color.parseColor(hex)) }
@@ -97,8 +112,11 @@ private fun parseTagColor(hex: String?): Color {
 @Composable
 fun LibraryScreen(
     recordings: List<RecordingEntity>,
+    recordingSpeakers: List<RecordingSpeakerRow>,
     expandedRecordingId: String?,
     expandedSegments: List<SegmentEntity>,
+    expandedSummary: MeetingSummaryEntity?,
+    expandedActionItems: List<ActionItemEntity>,
     playback: PlaybackState,
     searchQuery: String,
     onSearchChange: (String) -> Unit,
@@ -109,13 +127,21 @@ fun LibraryScreen(
     onTogglePlay: (RecordingEntity) -> Unit,
     onSeek: (RecordingEntity, Long) -> Unit,
     onTranscribeRecording: (RecordingEntity) -> Unit,
+    onSummarizeRecording: (RecordingEntity) -> Unit,
+    onToggleActionItem: (recordingId: String, itemId: Long, completed: Boolean) -> Unit,
     onRenameSpeaker: (recordingId: String, oldLabel: String, newLabel: String) -> Unit,
     onUpdateTitleAndTag: (recordingId: String, title: String, tagLabel: String?, tagColorHex: String?) -> Unit,
-    onShareText: (RecordingEntity, List<SegmentEntity>) -> Unit,
-    onExportCsv: (RecordingEntity, List<SegmentEntity>) -> Unit
+    onShareText: (RecordingEntity, List<SegmentEntity>, MeetingSummaryEntity?, List<ActionItemEntity>) -> Unit,
+    onShareSummaryMarkdown: (RecordingEntity, MeetingSummaryEntity?, List<ActionItemEntity>) -> Unit,
+    onShareAiPromptPack: (RecordingEntity, List<SegmentEntity>, MeetingSummaryEntity?, List<ActionItemEntity>) -> Unit,
+    onExportCsv: (RecordingEntity, List<SegmentEntity>) -> Unit,
+    onExportFilteredBatchCsv: (List<RecordingEntity>) -> Unit
 ) {
     var showSearch by remember { mutableStateOf(false) }
     var selectedTagFilter by remember { mutableStateOf<String?>(null) }
+    var selectedPersonFilter by remember { mutableStateOf<String?>(null) }
+    var selectedDateFilter by remember { mutableStateOf(DateRangeFilter.ALL) }
+    var showSummaryPane by remember(expandedRecordingId) { mutableStateOf(true) }
     var renameTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var renameInput by remember { mutableStateOf("") }
     var editTarget by remember { mutableStateOf<RecordingEntity?>(null) }
@@ -140,17 +166,50 @@ fun LibraryScreen(
         seen.values.sortedBy { it.first.lowercase(Locale.US) }
     }
 
+    val speakersByRecording = remember(recordingSpeakers) {
+        recordingSpeakers.groupBy({ it.recordingId }, { it.speakerLabel })
+    }
+
+    val availablePeople = remember(recordingSpeakers) {
+        recordingSpeakers.map { it.speakerLabel.trim() }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase(Locale.US) }
+            .sortedWith(
+                compareBy<String> { it.startsWith("Speaker ", ignoreCase = true) }
+                    .thenBy { it.lowercase(Locale.US) }
+            )
+    }
+
     val activeTagFilter = remember(selectedTagFilter, availableTags) {
         val current = selectedTagFilter ?: return@remember null
         if (availableTags.any { it.first.equals(current, ignoreCase = true) }) current else null
     }
 
-    val displayedRecordings = remember(recordings, activeTagFilter) {
-        if (activeTagFilter == null) recordings
-        else recordings.filter { it.tagLabel?.trim().equals(activeTagFilter, ignoreCase = true) }
+    val activePersonFilter = remember(selectedPersonFilter, availablePeople) {
+        val current = selectedPersonFilter ?: return@remember null
+        if (availablePeople.any { it.equals(current, ignoreCase = true) }) current else null
     }
 
-    // If a tag filter or search hides the currently expanded recording, collapse it & stop hidden audio
+    val displayedRecordings = remember(
+        recordings,
+        activeTagFilter,
+        activePersonFilter,
+        selectedDateFilter,
+        speakersByRecording
+    ) {
+        val cutoffMs = selectedDateFilter.days?.let { days ->
+            System.currentTimeMillis() - days * 24L * 60L * 60L * 1000L
+        }
+        recordings.filter { rec ->
+            val tagOk = activeTagFilter == null || rec.tagLabel?.trim().equals(activeTagFilter, ignoreCase = true)
+            val personOk = activePersonFilter == null ||
+                speakersByRecording[rec.id].orEmpty().any { it.equals(activePersonFilter, ignoreCase = true) }
+            val dateOk = cutoffMs == null || rec.createdAtMs >= cutoffMs
+            tagOk && personOk && dateOk
+        }
+    }
+
+    // If a filter or search hides the currently expanded recording, collapse it & stop hidden audio
     LaunchedEffect(displayedRecordings, expandedRecordingId) {
         if (expandedRecordingId != null && displayedRecordings.none { it.id == expandedRecordingId }) {
             onCollapseExpanded()
@@ -452,13 +511,25 @@ fun LibraryScreen(
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 1.6.sp
             )
-            IconButton(
-                onClick = {
-                    showSearch = !showSearch
-                    if (!showSearch) onSearchChange("")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (displayedRecordings.isNotEmpty()) {
+                    IconButton(onClick = { onExportFilteredBatchCsv(displayedRecordings) }) {
+                        Icon(
+                            Icons.Default.TableChart,
+                            contentDescription = "Export filtered meetings CSV",
+                            tint = DriftColors.BlueInk,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
-            ) {
-                Icon(Icons.Default.Search, contentDescription = "Search", tint = DriftColors.InkBlack)
+                IconButton(
+                    onClick = {
+                        showSearch = !showSearch
+                        if (!showSearch) onSearchChange("")
+                    }
+                ) {
+                    Icon(Icons.Default.Search, contentDescription = "Search", tint = DriftColors.InkBlack)
+                }
             }
         }
 
@@ -466,7 +537,7 @@ fun LibraryScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = onSearchChange,
-                placeholder = { Text("Search title, tag, or transcript...", fontSize = 14.sp) },
+                placeholder = { Text("Search person, summary, task, or transcript...", fontSize = 13.sp) },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = DriftColors.InkBlack,
@@ -476,35 +547,37 @@ fun LibraryScreen(
                 ),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 12.dp)
+                    .padding(bottom = 10.dp)
             )
         }
 
-        if (availableTags.isNotEmpty()) {
+        // Combined Date + Tag filter strip
+        if (recordings.isNotEmpty()) {
             LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 10.dp)
+                    .padding(bottom = 8.dp)
             ) {
-                item(key = "tag-all") {
-                    val isAll = activeTagFilter == null
+                items(DateRangeFilter.entries, key = { "date-${it.name}" }) { df ->
+                    val selected = selectedDateFilter == df
                     Surface(
-                        color = if (isAll) DriftColors.InkBlack else DriftColors.CanvasWhite,
+                        color = if (selected) DriftColors.InkBlack else DriftColors.CanvasWhite,
                         shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, if (isAll) DriftColors.InkBlack else DriftColors.Hairline),
-                        modifier = Modifier.clickable { selectedTagFilter = null }
+                        border = BorderStroke(1.dp, if (selected) DriftColors.InkBlack else DriftColors.Hairline),
+                        modifier = Modifier.clickable { selectedDateFilter = df }
                     ) {
                         Text(
-                            text = "ALL",
-                            color = if (isAll) DriftColors.CanvasWhite else DriftColors.InkBlack,
-                            fontSize = 11.sp,
+                            text = df.label,
+                            color = if (selected) DriftColors.CanvasWhite else DriftColors.InkBlack,
+                            fontSize = 10.sp,
                             fontWeight = FontWeight.SemiBold,
                             letterSpacing = 0.6.sp,
-                            modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                         )
                     }
                 }
+
                 items(availableTags, key = { "tag-${it.first}" }) { (label, hex) ->
                     val isSelected = activeTagFilter.equals(label, ignoreCase = true)
                     val dotColor = parseTagColor(hex)
@@ -538,6 +611,35 @@ fun LibraryScreen(
             }
         }
 
+        // People / Speaker filter strip
+        if (availablePeople.isNotEmpty()) {
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp)
+            ) {
+                items(availablePeople, key = { "person-$it" }) { person ->
+                    val isSelected = activePersonFilter.equals(person, ignoreCase = true)
+                    Surface(
+                        color = if (isSelected) DriftColors.BlueInk else DriftColors.IceWash.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.clickable {
+                            selectedPersonFilter = if (isSelected) null else person
+                        }
+                    ) {
+                        Text(
+                            text = person,
+                            color = if (isSelected) DriftColors.CanvasWhite else DriftColors.BlueInk,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+        }
+
         if (displayedRecordings.isEmpty()) {
             Box(
                 modifier = Modifier
@@ -546,7 +648,12 @@ fun LibraryScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = if (activeTagFilter != null) "No captures tagged \"$activeTagFilter\"" else "No captures yet",
+                    text = when {
+                        activePersonFilter != null -> "No captures with \"$activePersonFilter\""
+                        activeTagFilter != null -> "No captures tagged \"$activeTagFilter\""
+                        selectedDateFilter != DateRangeFilter.ALL -> "No captures in ${selectedDateFilter.label}"
+                        else -> "No captures yet"
+                    },
                     color = DriftColors.InkBlack.copy(alpha = 0.4f),
                     fontSize = 14.sp
                 )
@@ -774,7 +881,7 @@ fun LibraryScreen(
                                     Spacer(Modifier.height(10.dp))
                                 }
 
-                                // Compact action row: Transcribe + Edit / Share / CSV / Delete
+                                // Compact action row: Transcribe + Edit / AI Prompt / Share / CSV / Delete
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -827,12 +934,27 @@ fun LibraryScreen(
 
                                     if (expandedSegments.isNotEmpty()) {
                                         IconButton(
-                                            onClick = { onShareText(item, expandedSegments) },
+                                            onClick = {
+                                                onShareAiPromptPack(item, expandedSegments, expandedSummary, expandedActionItems)
+                                            },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.AutoAwesome,
+                                                contentDescription = "Send prompt pack to Claude / ChatGPT / Gemini",
+                                                tint = DriftColors.BlueInk,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                onShareText(item, expandedSegments, expandedSummary, expandedActionItems)
+                                            },
                                             modifier = Modifier.size(32.dp)
                                         ) {
                                             Icon(
                                                 Icons.Default.Share,
-                                                contentDescription = "Share text",
+                                                contentDescription = "Share summary & transcript",
                                                 tint = DriftColors.InkBlack,
                                                 modifier = Modifier.size(18.dp)
                                             )
@@ -863,84 +985,336 @@ fun LibraryScreen(
                                     }
                                 }
 
-                                // Transcript inline
+                                // Summary & Transcript inline
                                 Spacer(Modifier.height(10.dp))
                                 if (expandedSegments.isEmpty()) {
                                     Text(
-                                        text = if (item.transcriptionStatus == TranscriptionStatus.TRANSCRIBING) {
-                                            "Transcribing locally..."
-                                        } else {
-                                            "No transcript yet"
+                                        text = when (item.transcriptionStatus) {
+                                            TranscriptionStatus.TRANSCRIBING -> "Transcribing locally..."
+                                            TranscriptionStatus.PENDING_CHARGE -> "Queued for local transcription..."
+                                            else -> "No transcript yet"
                                         },
                                         color = DriftColors.InkBlack.copy(alpha = 0.45f),
                                         fontSize = 13.sp,
                                         modifier = Modifier.padding(vertical = 6.dp)
                                     )
                                 } else {
-                                    val activeIndex = expandedSegments.indexOfLast { it.timestampMs <= itemPosition }
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        expandedSegments.forEachIndexed { idx, seg ->
-                                            val highlighted = !item.audioDeleted && isThisPlaying && idx == activeIndex
-                                            val wallMs = if (seg.wallClockMs > 0L) {
-                                                seg.wallClockMs
-                                            } else {
-                                                item.createdAtMs + seg.timestampMs
-                                            }
-                                            Column(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .background(
-                                                        color = if (highlighted) DriftColors.IceWash else DriftColors.CanvasWhite,
-                                                        shape = RoundedCornerShape(6.dp)
-                                                    )
-                                                    .clickable(enabled = !item.audioDeleted) {
-                                                        onSeek(item, seg.timestampMs)
-                                                    }
-                                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    // Segmented SUMMARY | TRANSCRIPT toggle
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Surface(
+                                            color = DriftColors.IceWash.copy(alpha = 0.7f),
+                                            shape = CircleShape
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(2.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(2.dp)
                                             ) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Row(
-                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                                        verticalAlignment = Alignment.CenterVertically
+                                                val openActions = expandedActionItems.count { !it.completed }
+                                                val summaryLabel = if (openActions > 0) "SUMMARY ($openActions)" else "SUMMARY"
+                                                listOf(true to summaryLabel, false to "TRANSCRIPT").forEach { (isSum, lbl) ->
+                                                    val sel = showSummaryPane == isSum
+                                                    Surface(
+                                                        color = if (sel) DriftColors.InkBlack else Color.Transparent,
+                                                        shape = CircleShape,
+                                                        modifier = Modifier.clickable { showSummaryPane = isSum }
                                                     ) {
                                                         Text(
-                                                            text = seg.speakerLabel.uppercase(),
+                                                            text = lbl,
+                                                            color = if (sel) DriftColors.CanvasWhite else DriftColors.BlueInk,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            letterSpacing = 0.6.sp,
+                                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        Text(
+                                            text = if (expandedSummary != null) "REFRESH" else "SUMMARIZE",
+                                            color = DriftColors.BlueInk,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 0.7.sp,
+                                            modifier = Modifier.clickable { onSummarizeRecording(item) }
+                                        )
+                                    }
+
+                                    if (showSummaryPane) {
+                                        if (expandedSummary == null) {
+                                            OutlinedButton(
+                                                onClick = { onSummarizeRecording(item) },
+                                                border = BorderStroke(1.dp, DriftColors.InkBlack),
+                                                shape = RoundedCornerShape(20.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(
+                                                    text = "GENERATE LOCAL SUMMARY & ACTION ITEMS",
+                                                    color = DriftColors.InkBlack,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    letterSpacing = 0.8.sp
+                                                )
+                                            }
+                                        } else {
+                                            val decisions = remember(expandedSummary.decisionsJson) {
+                                                LocalMeetingSummarizer.parseStringList(expandedSummary.decisionsJson)
+                                            }
+                                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                Surface(
+                                                    color = DriftColors.IceWash.copy(alpha = 0.35f),
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Column(
+                                                        modifier = Modifier.padding(12.dp),
+                                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "WHAT WAS DISCUSSED",
                                                             color = DriftColors.BlueInk,
                                                             fontSize = 10.sp,
                                                             fontWeight = FontWeight.Bold,
-                                                            letterSpacing = 0.7.sp,
-                                                            modifier = Modifier.clickable {
-                                                                renameInput = seg.speakerLabel
-                                                                renameTarget = item.id to seg.speakerLabel
-                                                            }
+                                                            letterSpacing = 0.9.sp
                                                         )
-                                                        if (seg.isOverlapping) {
+                                                        Text(
+                                                            text = expandedSummary.overview,
+                                                            color = DriftColors.InkBlack,
+                                                            fontSize = 13.sp,
+                                                            lineHeight = 19.sp
+                                                        )
+                                                        if (decisions.isNotEmpty()) {
+                                                            Spacer(Modifier.height(2.dp))
                                                             Text(
-                                                                text = "OVERLAP",
-                                                                color = DriftColors.AcousticBlue,
-                                                                fontSize = 9.sp,
-                                                                fontWeight = FontWeight.Bold
+                                                                text = "DECISIONS",
+                                                                color = DriftColors.BlueInk,
+                                                                fontSize = 10.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                letterSpacing = 0.9.sp
                                                             )
+                                                            decisions.forEach { dec ->
+                                                                Text(
+                                                                    text = "• $dec",
+                                                                    color = DriftColors.InkBlack.copy(alpha = 0.85f),
+                                                                    fontSize = 12.sp,
+                                                                    lineHeight = 17.sp
+                                                                )
+                                                            }
                                                         }
                                                     }
+                                                }
+
+                                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                     Text(
-                                                        text = clockFmt.format(Date(wallMs)),
-                                                        color = DriftColors.InkBlack.copy(alpha = 0.4f),
-                                                        fontFamily = FontFamily.Monospace,
-                                                        fontSize = 10.sp
+                                                        text = "ACTION ITEMS & DEADLINES",
+                                                        color = DriftColors.BlueInk,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        letterSpacing = 0.9.sp
+                                                    )
+                                                    if (expandedActionItems.isEmpty()) {
+                                                        Text(
+                                                            text = "No explicit action items detected in this transcript.",
+                                                            color = DriftColors.InkBlack.copy(alpha = 0.5f),
+                                                            fontSize = 12.sp
+                                                        )
+                                                    } else {
+                                                        expandedActionItems.forEach { act ->
+                                                            Surface(
+                                                                color = DriftColors.CanvasWhite,
+                                                                shape = RoundedCornerShape(8.dp),
+                                                                border = BorderStroke(1.dp, DriftColors.Hairline),
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .clickable(enabled = !item.audioDeleted) {
+                                                                        onSeek(item, act.sourceTimestampMs)
+                                                                    }
+                                                            ) {
+                                                                Row(
+                                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                                                    verticalAlignment = Alignment.CenterVertically
+                                                                ) {
+                                                                    Checkbox(
+                                                                        checked = act.completed,
+                                                                        onCheckedChange = { done ->
+                                                                            onToggleActionItem(item.id, act.id, done)
+                                                                        },
+                                                                        colors = CheckboxDefaults.colors(
+                                                                            checkedColor = DriftColors.InkBlack,
+                                                                            uncheckedColor = DriftColors.InkBlack.copy(alpha = 0.45f)
+                                                                        ),
+                                                                        modifier = Modifier.size(28.dp)
+                                                                    )
+                                                                    Spacer(Modifier.width(6.dp))
+                                                                    Column(modifier = Modifier.weight(1f)) {
+                                                                        Row(
+                                                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                                            verticalAlignment = Alignment.CenterVertically
+                                                                        ) {
+                                                                            Surface(
+                                                                                color = DriftColors.IceWash,
+                                                                                shape = RoundedCornerShape(6.dp)
+                                                                            ) {
+                                                                                Text(
+                                                                                    text = act.owner.uppercase(),
+                                                                                    color = DriftColors.BlueInk,
+                                                                                    fontSize = 9.sp,
+                                                                                    fontWeight = FontWeight.Bold,
+                                                                                    letterSpacing = 0.5.sp,
+                                                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                                                )
+                                                                            }
+                                                                            if (act.deadline.isNotBlank()) {
+                                                                                Text(
+                                                                                    text = act.deadline,
+                                                                                    color = DriftColors.InkBlack.copy(alpha = 0.65f),
+                                                                                    fontFamily = FontFamily.Monospace,
+                                                                                    fontSize = 10.sp,
+                                                                                    fontWeight = FontWeight.SemiBold
+                                                                                )
+                                                                            }
+                                                                        }
+                                                                        Spacer(Modifier.height(3.dp))
+                                                                        Text(
+                                                                            text = act.task,
+                                                                            color = if (act.completed) {
+                                                                                DriftColors.InkBlack.copy(alpha = 0.45f)
+                                                                            } else {
+                                                                                DriftColors.InkBlack
+                                                                            },
+                                                                            textDecoration = if (act.completed) {
+                                                                                TextDecoration.LineThrough
+                                                                            } else {
+                                                                                TextDecoration.None
+                                                                            },
+                                                                            fontSize = 13.sp,
+                                                                            lineHeight = 18.sp
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            onShareSummaryMarkdown(item, expandedSummary, expandedActionItems)
+                                                        },
+                                                        border = BorderStroke(1.dp, DriftColors.Hairline),
+                                                        shape = RoundedCornerShape(18.dp),
+                                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .height(32.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "SHARE SUMMARY",
+                                                            color = DriftColors.InkBlack,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            letterSpacing = 0.6.sp
+                                                        )
+                                                    }
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            onShareAiPromptPack(item, expandedSegments, expandedSummary, expandedActionItems)
+                                                        },
+                                                        border = BorderStroke(1.dp, DriftColors.BlueInk),
+                                                        shape = RoundedCornerShape(18.dp),
+                                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .height(32.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "SEND TO CLAUDE / AI",
+                                                            color = DriftColors.BlueInk,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            letterSpacing = 0.6.sp
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        val activeIndex = expandedSegments.indexOfLast { it.timestampMs <= itemPosition }
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            expandedSegments.forEachIndexed { idx, seg ->
+                                                val highlighted = !item.audioDeleted && isThisPlaying && idx == activeIndex
+                                                val wallMs = if (seg.wallClockMs > 0L) {
+                                                    seg.wallClockMs
+                                                } else {
+                                                    item.createdAtMs + seg.timestampMs
+                                                }
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .background(
+                                                            color = if (highlighted) DriftColors.IceWash else DriftColors.CanvasWhite,
+                                                            shape = RoundedCornerShape(6.dp)
+                                                        )
+                                                        .clickable(enabled = !item.audioDeleted) {
+                                                            onSeek(item, seg.timestampMs)
+                                                        }
+                                                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Row(
+                                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                            verticalAlignment = Alignment.CenterVertically
+                                                        ) {
+                                                            Text(
+                                                                text = seg.speakerLabel.uppercase(),
+                                                                color = DriftColors.BlueInk,
+                                                                fontSize = 10.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                letterSpacing = 0.7.sp,
+                                                                modifier = Modifier.clickable {
+                                                                    renameInput = seg.speakerLabel
+                                                                    renameTarget = item.id to seg.speakerLabel
+                                                                }
+                                                            )
+                                                            if (seg.isOverlapping) {
+                                                                Text(
+                                                                    text = "OVERLAP",
+                                                                    color = DriftColors.AcousticBlue,
+                                                                    fontSize = 9.sp,
+                                                                    fontWeight = FontWeight.Bold
+                                                                )
+                                                            }
+                                                        }
+                                                        Text(
+                                                            text = clockFmt.format(Date(wallMs)),
+                                                            color = DriftColors.InkBlack.copy(alpha = 0.4f),
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontSize = 10.sp
+                                                        )
+                                                    }
+                                                    Spacer(Modifier.height(2.dp))
+                                                    Text(
+                                                        text = seg.originalText,
+                                                        color = DriftColors.InkBlack,
+                                                        fontSize = 14.sp,
+                                                        lineHeight = 20.sp
                                                     )
                                                 }
-                                                Spacer(Modifier.height(2.dp))
-                                                Text(
-                                                    text = seg.originalText,
-                                                    color = DriftColors.InkBlack,
-                                                    fontSize = 14.sp,
-                                                    lineHeight = 20.sp
-                                                )
                                             }
                                         }
                                     }
