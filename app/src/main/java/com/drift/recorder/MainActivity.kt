@@ -48,18 +48,25 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.drift.recorder.ai.ChargingTranscriptionWorker
 import com.drift.recorder.ai.ModelDownloader
+import com.drift.recorder.audio.AudioCuePlayer
 import com.drift.recorder.audio.CaptureService
 import com.drift.recorder.audio.CaptureState
 import com.drift.recorder.audio.EncryptedPcmPlayer
 import com.drift.recorder.data.DriftDatabase
+import com.drift.recorder.data.DriftSettingsStore
 import com.drift.recorder.data.RecordingEntity
 import com.drift.recorder.security.CryptoAudioStore
+import com.drift.recorder.sync.CloudSyncWorker
+import com.drift.recorder.sync.TranscriptExporter
 import com.drift.recorder.ui.CaptureScreen
 import com.drift.recorder.ui.DriftColors
 import com.drift.recorder.ui.LibraryScreen
+import com.drift.recorder.ui.SettingsScreen
 import com.drift.recorder.update.AppUpdater
 import com.drift.recorder.update.ReleaseInfo
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
@@ -71,6 +78,7 @@ class MainActivity : ComponentActivity() {
     private val serviceState = MutableStateFlow(CaptureState())
 
     private lateinit var db: DriftDatabase
+    private lateinit var settingsStore: DriftSettingsStore
     private lateinit var cryptoStore: CryptoAudioStore
     private lateinit var player: EncryptedPcmPlayer
     private lateinit var modelDownloader: ModelDownloader
@@ -111,6 +119,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         db = DriftDatabase.get(this)
+        settingsStore = DriftSettingsStore(this)
         cryptoStore = CryptoAudioStore(this)
         player = EncryptedPcmPlayer(cryptoStore)
         modelDownloader = ModelDownloader(this)
@@ -129,7 +138,7 @@ class MainActivity : ComponentActivity() {
         val uiScope = rememberCoroutineScope()
         var activeTab by remember { mutableIntStateOf(0) }
         var searchQuery by remember { mutableStateOf("") }
-        var selectedRecording by remember { mutableStateOf<RecordingEntity?>(null) }
+        var selectedRecordingId by remember { mutableStateOf<String?>(null) }
 
         var modelsReady by remember { mutableStateOf(modelDownloader.areModelsReady()) }
         var isDownloadingModels by remember { mutableStateOf(false) }
@@ -141,6 +150,11 @@ class MainActivity : ComponentActivity() {
 
         val capture by serviceState.collectAsState()
         val playback by player.state.collectAsState()
+        val settings by settingsStore.settings.collectAsState()
+
+        val pendingChargeCount by db.dao().observePendingCount().collectAsState(initial = 0)
+        val pendingSyncCount by db.dao().observePendingSyncCount().collectAsState(initial = 0)
+        val totalBytesFreed by db.dao().observeTotalBytesFreed().collectAsState(initial = 0L)
 
         LaunchedEffect(Unit) {
             availableUpdate = appUpdater.checkForUpdate()
@@ -150,6 +164,10 @@ class MainActivity : ComponentActivity() {
             if (searchQuery.isBlank()) db.dao().observeRecordings()
             else db.dao().searchRecordings(searchQuery)
         }.collectAsState(initial = emptyList())
+
+        val selectedRecording: RecordingEntity? = remember(recordings, selectedRecordingId) {
+            recordings.firstOrNull { it.id == selectedRecordingId }
+        }
 
         val segments by remember(selectedRecording?.id) {
             selectedRecording?.let { db.dao().observeSegments(it.id) } ?: flowOf(emptyList())
@@ -200,16 +218,14 @@ class MainActivity : ComponentActivity() {
             }
 
             Box(modifier = Modifier.weight(1f)) {
-                if (activeTab == 0) {
-                    CaptureScreen(
+                when (activeTab) {
+                    0 -> CaptureScreen(
                         state = capture,
                         modelsReady = modelsReady,
                         isDownloadingModels = isDownloadingModels,
                         modelStatusText = modelStatusText,
                         modelProgress = modelProgress,
-                        onSelectLanguage = { code ->
-                            captureService?.setTargetLanguage(code)
-                        },
+                        pendingChargeCount = pendingChargeCount,
                         onDownloadModels = {
                             isDownloadingModels = true
                             modelStatusText = "Starting model download..."
@@ -227,16 +243,19 @@ class MainActivity : ComponentActivity() {
                                 isDownloadingModels = false
                             }
                         },
-                        onToggleRecord = {
-                            if (capture.isRecording) {
-                                captureService?.stopCapture()
+                        onStartOrTogglePause = {
+                            if (capture.hasActiveSession) {
+                                captureService?.togglePauseResume()
                             } else {
                                 requestPermissionsAndRecord()
                             }
+                        },
+                        onFinishSession = {
+                            captureService?.finishSession()
                         }
                     )
-                } else {
-                    LibraryScreen(
+
+                    1 -> LibraryScreen(
                         recordings = recordings,
                         selectedRecording = selectedRecording,
                         segments = segments,
@@ -244,13 +263,17 @@ class MainActivity : ComponentActivity() {
                         searchQuery = searchQuery,
                         onSearchChange = { searchQuery = it },
                         onSelectRecording = { rec ->
-                            selectedRecording = rec
-                            player.loadAndPlay(rec.id, rec.durationMs, startMs = 0L)
+                            selectedRecordingId = rec.id
+                            if (!rec.audioDeleted && cryptoStore.hasAudioFile(rec.id)) {
+                                player.loadAndPlay(rec.id, rec.speechDurationMs.takeIf { it > 0 } ?: rec.durationMs, startMs = 0L)
+                            } else {
+                                player.stop()
+                            }
                         },
                         onDeleteRecording = { rec ->
-                            if (selectedRecording?.id == rec.id) {
+                            if (selectedRecordingId == rec.id) {
                                 player.stop()
-                                selectedRecording = null
+                                selectedRecordingId = null
                             }
                             lifecycleScope.launch {
                                 db.dao().deleteRecording(rec.id)
@@ -258,7 +281,49 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         onTogglePlay = { player.togglePlayPause() },
-                        onSeek = { ms -> player.seekTo(ms) }
+                        onSeek = { ms -> player.seekTo(ms) },
+                        onTranscribeNow = {
+                            ChargingTranscriptionWorker.runNow(this@MainActivity)
+                        },
+                        onRenameSpeaker = { recId, oldLabel, newLabel ->
+                            lifecycleScope.launch {
+                                db.dao().renameSpeaker(recId, oldLabel, newLabel)
+                            }
+                        },
+                        onShareText = { rec, segs ->
+                            TranscriptExporter.shareText(this@MainActivity, rec, segs)
+                        },
+                        onExportCsv = { rec, segs ->
+                            TranscriptExporter.shareCsvFile(this@MainActivity, rec, segs)
+                        }
+                    )
+
+                    else -> SettingsScreen(
+                        settings = settings,
+                        pendingChargeCount = pendingChargeCount,
+                        pendingSyncCount = pendingSyncCount,
+                        totalBytesFreed = totalBytesFreed,
+                        onUpdateSettings = { transform ->
+                            settingsStore.update(transform)
+                            val updated = settingsStore.current
+                            CloudSyncWorker.schedule(this@MainActivity, updated)
+                            if (updated.transcribeOnlyWhenCharging && pendingChargeCount > 0) {
+                                ChargingTranscriptionWorker.scheduleWhenCharging(this@MainActivity)
+                            }
+                        },
+                        onTranscribeNow = {
+                            ChargingTranscriptionWorker.runNow(this@MainActivity)
+                        },
+                        onSyncNow = {
+                            CloudSyncWorker.syncNow(this@MainActivity, settingsStore.current)
+                        },
+                        onTestDingDong = {
+                            uiScope.launch {
+                                AudioCuePlayer.playDing()
+                                delay(350L)
+                                AudioCuePlayer.playDong()
+                            }
+                        }
                     )
                 }
             }
@@ -278,10 +343,16 @@ class MainActivity : ComponentActivity() {
                     onClick = { activeTab = 0 }
                 )
                 MinimalTabButton(
-                    label = "LIBRARY",
+                    label = if (pendingChargeCount > 0) "LIBRARY ($pendingChargeCount)" else "LIBRARY",
                     selected = activeTab == 1,
                     modifier = Modifier.weight(1f),
                     onClick = { activeTab = 1 }
+                )
+                MinimalTabButton(
+                    label = "SETTINGS",
+                    selected = activeTab == 2,
+                    modifier = Modifier.weight(1f),
+                    onClick = { activeTab = 2 }
                 )
             }
         }
@@ -304,9 +375,9 @@ class MainActivity : ComponentActivity() {
             Text(
                 text = label,
                 color = if (selected) DriftColors.InkBlack else DriftColors.InkBlack.copy(alpha = 0.4f),
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                letterSpacing = 1.4.sp
+                letterSpacing = 1.2.sp
             )
             Spacer(Modifier.height(4.dp))
             Box(

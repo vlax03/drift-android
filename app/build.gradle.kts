@@ -84,14 +84,12 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.10.1")
 
-    // Local Speech-to-Text + Silero VAD (verify latest tag/AAR URL during pre-flight)
+    // Charging-triggered background transcription queue
+    implementation("androidx.work:work-runtime-ktx:2.10.1")
+
+    // Local English Speech-to-Text (Moonshine v2 Base), Silero VAD & NeMo SpeakerNet
     implementation("com.github.k2-fsa.sherpa-onnx:sherpa-onnx:v2.0.1")
-
-    // Offline Text Translation (~30 MB per language pack, runs locally after fetch)
-    implementation("com.google.mlkit:translate:17.0.3")
-    implementation("com.google.mlkit:language-id:17.0.6")
 
     // Hardware-backed Encryption (replaces deprecated androidx.security:security-crypto)
     implementation("com.google.crypto.tink:tink-android:1.16.0")

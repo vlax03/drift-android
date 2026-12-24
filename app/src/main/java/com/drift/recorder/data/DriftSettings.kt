@@ -1,0 +1,75 @@
+package com.drift.recorder.data
+
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+data class DriftSettings(
+    val transcribeOnlyWhenCharging: Boolean = true,
+    val autoDeleteAudioAfterValidation: Boolean = true,
+    val trimSilenceDuringCapture: Boolean = true,
+    val audioCuesEnabled: Boolean = true,
+    val speakerIdEnabled: Boolean = true,
+    val cloudSyncEnabled: Boolean = false,
+    val cloudSyncWebhookUrl: String = "",
+    val cloudSyncSecret: String = "",
+    val syncRequireCharging: Boolean = true,
+    val syncWifiOnly: Boolean = true
+)
+
+class DriftSettingsStore(context: Context) {
+
+    private val prefs = context.applicationContext.getSharedPreferences(
+        "drift_settings",
+        Context.MODE_PRIVATE
+    )
+
+    private val _settings = MutableStateFlow(readSettings())
+    val settings: StateFlow<DriftSettings> = _settings.asStateFlow()
+
+    val current: DriftSettings get() = _settings.value
+
+    private fun readSettings(): DriftSettings = DriftSettings(
+        transcribeOnlyWhenCharging = prefs.getBoolean(KEY_CHARGING_ONLY, true),
+        autoDeleteAudioAfterValidation = prefs.getBoolean(KEY_AUTO_DELETE, true),
+        trimSilenceDuringCapture = prefs.getBoolean(KEY_TRIM_SILENCE, true),
+        audioCuesEnabled = prefs.getBoolean(KEY_AUDIO_CUES, true),
+        speakerIdEnabled = prefs.getBoolean(KEY_SPEAKER_ID, true),
+        cloudSyncEnabled = prefs.getBoolean(KEY_CLOUD_SYNC_ENABLED, false),
+        cloudSyncWebhookUrl = prefs.getString(KEY_CLOUD_WEBHOOK_URL, "") ?: "",
+        cloudSyncSecret = prefs.getString(KEY_CLOUD_SECRET, "") ?: "",
+        syncRequireCharging = prefs.getBoolean(KEY_SYNC_REQUIRE_CHARGING, true),
+        syncWifiOnly = prefs.getBoolean(KEY_SYNC_WIFI_ONLY, true)
+    )
+
+    fun update(transform: (DriftSettings) -> DriftSettings) {
+        val next = transform(_settings.value)
+        prefs.edit()
+            .putBoolean(KEY_CHARGING_ONLY, next.transcribeOnlyWhenCharging)
+            .putBoolean(KEY_AUTO_DELETE, next.autoDeleteAudioAfterValidation)
+            .putBoolean(KEY_TRIM_SILENCE, next.trimSilenceDuringCapture)
+            .putBoolean(KEY_AUDIO_CUES, next.audioCuesEnabled)
+            .putBoolean(KEY_SPEAKER_ID, next.speakerIdEnabled)
+            .putBoolean(KEY_CLOUD_SYNC_ENABLED, next.cloudSyncEnabled)
+            .putString(KEY_CLOUD_WEBHOOK_URL, next.cloudSyncWebhookUrl.trim())
+            .putString(KEY_CLOUD_SECRET, next.cloudSyncSecret.trim())
+            .putBoolean(KEY_SYNC_REQUIRE_CHARGING, next.syncRequireCharging)
+            .putBoolean(KEY_SYNC_WIFI_ONLY, next.syncWifiOnly)
+            .apply()
+        _settings.value = next
+    }
+
+    companion object {
+        private const val KEY_CHARGING_ONLY = "transcribe_only_when_charging"
+        private const val KEY_AUTO_DELETE = "auto_delete_audio_after_validation"
+        private const val KEY_TRIM_SILENCE = "trim_silence_during_capture"
+        private const val KEY_AUDIO_CUES = "audio_cues_enabled"
+        private const val KEY_SPEAKER_ID = "speaker_id_enabled"
+        private const val KEY_CLOUD_SYNC_ENABLED = "cloud_sync_enabled"
+        private const val KEY_CLOUD_WEBHOOK_URL = "cloud_sync_webhook_url"
+        private const val KEY_CLOUD_SECRET = "cloud_sync_secret"
+        private const val KEY_SYNC_REQUIRE_CHARGING = "sync_require_charging"
+        private const val KEY_SYNC_WIFI_ONLY = "sync_wifi_only"
+    }
+}

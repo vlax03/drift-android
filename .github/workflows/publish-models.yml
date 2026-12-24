@@ -1,4 +1,4 @@
-name: Publish Speech Models (models-v1)
+name: Publish Speech Models (models-v2)
 
 on:
   workflow_dispatch:
@@ -10,41 +10,42 @@ jobs:
   publish-models:
     runs-on: ubuntu-latest
     steps:
-      - name: Download & verify Silero VAD + Moonshine Tiny EN INT8
+      - name: Download & verify Silero VAD + Moonshine v2 Base EN + NeMo SpeakerNet EN
         run: |
           set -euo pipefail
           mkdir -p models_dist
+
           curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx" \
             -o models_dist/silero_vad.onnx
-          curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-tiny-en-int8.tar.bz2" \
-            -o /tmp/moonshine.tar.bz2
-          tar -xjf /tmp/moonshine.tar.bz2 -C /tmp
-          cp /tmp/sherpa-onnx-moonshine-tiny-en-int8/preprocess.onnx models_dist/
-          cp /tmp/sherpa-onnx-moonshine-tiny-en-int8/encode.int8.onnx models_dist/
-          cp /tmp/sherpa-onnx-moonshine-tiny-en-int8/uncached_decode.int8.onnx models_dist/
-          cp /tmp/sherpa-onnx-moonshine-tiny-en-int8/cached_decode.int8.onnx models_dist/
-          cp /tmp/sherpa-onnx-moonshine-tiny-en-int8/tokens.txt models_dist/
+
+          curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-base-en-quantized-2026-02-27.tar.bz2" \
+            -o /tmp/moonshine-v2.tar.bz2
+          tar -xjf /tmp/moonshine-v2.tar.bz2 -C /tmp
+          cp /tmp/sherpa-onnx-moonshine-base-en-quantized-2026-02-27/encoder_model.ort models_dist/
+          cp /tmp/sherpa-onnx-moonshine-base-en-quantized-2026-02-27/decoder_model_merged.ort models_dist/
+          cp /tmp/sherpa-onnx-moonshine-base-en-quantized-2026-02-27/tokens.txt models_dist/
+
+          curl -fsSL "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_speakerverification_speakernet.onnx" \
+            -o models_dist/speaker_en.onnx
 
           cat <<'EOF' > /tmp/expected.sha256
           9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6  models_dist/silero_vad.onnx
-          f33addce61a143460fe753b5ee5b7db255e5140b5b779c065b94f6c83ff0bf4e  models_dist/preprocess.onnx
-          8774dfba578de027ec6595c2c654a0836434489bc963a0db124a7f181f571acb  models_dist/encode.int8.onnx
-          216737000dd5881a17aa043f6bbd286add33e4c3b0ae257153e2ec15438bdc41  models_dist/uncached_decode.int8.onnx
-          2aff28bba6a03d8dcf5c9feac45462629bae37317442299f28115ad09da773f6  models_dist/cached_decode.int8.onnx
-          1165c2aeb9f72f457a83be2d459a09054f27490acd9b41bd43794dfd25e296ea  models_dist/tokens.txt
+          7c66495948d0d08ec1af454cd4b5514862ae6511e94712a60e6d83eaec8dc8cf  models_dist/encoder_model.ort
+          d9d7b333af34bc552580576ddcf248a1c6c839e0d3b43b09afb9376ed009899d  models_dist/decoder_model_merged.ort
+          2870d843e14c1e187bf1913a521562a63b53933814bd7f2145120468f494a049  models_dist/tokens.txt
+          d204dc8aac0014b8543f05fc8e310510c7022bc65b6452c203ec205ef7a66b23  models_dist/speaker_en.onnx
           EOF
           sha256sum -c /tmp/expected.sha256
 
-      - name: Publish models-v1 GitHub Release
+      - name: Publish models-v2 GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: models-v1
-          name: Drift Local Speech Models (v1)
-          body: Silero VAD + Moonshine Tiny EN INT8 weights for on-demand offline download. SHA-256 checksums are verified and pinned in `ModelDownloader.kt`.
+          tag_name: models-v2
+          name: Drift Local English + Speaker Models (v2)
+          body: Silero VAD + Moonshine v2 Base EN (quantized) + NeMo SpeakerNet EN voiceprint model for offline English transcription & speaker separation. Verified SHA-256 hashes are pinned in `ModelDownloader.kt`.
           files: |
             models_dist/silero_vad.onnx
-            models_dist/preprocess.onnx
-            models_dist/encode.int8.onnx
-            models_dist/uncached_decode.int8.onnx
-            models_dist/cached_decode.int8.onnx
+            models_dist/encoder_model.ort
+            models_dist/decoder_model_merged.ort
             models_dist/tokens.txt
+            models_dist/speaker_en.onnx

@@ -1,72 +1,53 @@
 package com.drift.recorder.ai
 
-import com.google.mlkit.common.model.DownloadConditions
-import com.google.mlkit.nl.languageid.LanguageIdentification
-import com.google.mlkit.nl.translate.TranslateLanguage
-import com.google.mlkit.nl.translate.Translation
-import com.google.mlkit.nl.translate.Translator
-import com.google.mlkit.nl.translate.TranslatorOptions
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineMoonshineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineRecognizer
 import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingManager
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.File
 
-data class TargetLanguageOption(
-    val label: String,
-    val code: String?
-)
-
-val SUPPORTED_TARGET_LANGUAGES = listOf(
-    TargetLanguageOption("OFF", null),
-    TargetLanguageOption("ES", TranslateLanguage.SPANISH),
-    TargetLanguageOption("FR", TranslateLanguage.FRENCH),
-    TargetLanguageOption("DE", TranslateLanguage.GERMAN),
-    TargetLanguageOption("PT", TranslateLanguage.PORTUGUESE),
-    TargetLanguageOption("IT", TranslateLanguage.ITALIAN),
-    TargetLanguageOption("JA", TranslateLanguage.JAPANESE),
-    TargetLanguageOption("ZH", TranslateLanguage.CHINESE)
-)
-
 data class PendingUtterance(
     val timestampMs: Long,
+    val wallClockMs: Long,
     val samples: FloatArray
 )
 
 data class TranscriptChunk(
     val timestampMs: Long,
-    val originalText: String,
-    val translatedText: String?,
-    val detectedLang: String
+    val wallClockMs: Long,
+    val speakerLabel: String,
+    val originalText: String
 )
 
 /**
- * Loads ONNX models from filesDir/models/ downloaded by ModelDownloader.
- * VAD and STT/translation are separated so CaptureService can record PCM
- * without stalling during Moonshine decode or ML Kit pack downloads.
+ * English-only local speech engine built on sherpa-onnx:
+ * - Silero VAD (~640 KB, 1 thread): low-power speech detection & silence skipping
+ * - Moonshine v2 Base EN quantized (~135 MB, 3 threads): high-accuracy local English STT
+ * - NeMo SpeakerNet EN (~23 MB, 2 threads): per-utterance on-device speaker clustering
+ *
+ * VAD can be initialized independently during all-day Charge-Only capture so Moonshine
+ * and SpeakerNet consume zero RAM and battery until the phone is plugged in.
  */
 class LocalSpeechEngine(private val modelsDir: File) {
 
     private var vad: Vad? = null
     private var recognizer: OfflineRecognizer? = null
-    private val langId = LanguageIdentification.getClient()
-    private val translatorCache = mutableMapOf<String, Translator>()
+    private var speakerExtractor: SpeakerEmbeddingExtractor? = null
+    private var speakerManager: SpeakerEmbeddingManager? = null
+    private var speakerCount: Int = 0
+    private var lastSpeakerLabel: String = "Speaker 1"
 
-    @Volatile
-    var targetLanguageCode: String? = TranslateLanguage.SPANISH
-
-    suspend fun initialize() = withContext(Dispatchers.Default) {
-        if (recognizer != null) return@withContext
-
+    suspend fun initializeVadOnly() = withContext(Dispatchers.Default) {
+        if (vad != null) return@withContext
         val vadPath = File(modelsDir, "silero_vad.onnx").absolutePath
-        val moonshineDir = File(modelsDir, "moonshine")
-
         val vadConfig = VadModelConfig(
             sileroVadModelConfig = SileroVadModelConfig(
                 model = vadPath,
@@ -74,37 +55,72 @@ class LocalSpeechEngine(private val modelsDir: File) {
                 minSilenceDuration = 0.45f,
                 minSpeechDuration = 0.25f,
                 windowSize = 512,
-                maxSpeechDuration = 10.0f
+                maxSpeechDuration = 12.0f
             ),
             sampleRate = 16000,
             numThreads = 1,
             provider = "cpu"
         )
         vad = Vad(assetManager = null, config = vadConfig)
+    }
 
-        val sttConfig = OfflineRecognizerConfig(
-            modelConfig = OfflineModelConfig(
-                moonshine = OfflineMoonshineModelConfig(
-                    preprocessor = File(moonshineDir, "preprocess.onnx").absolutePath,
-                    encoder = File(moonshineDir, "encode.int8.onnx").absolutePath,
-                    uncachedDecoder = File(moonshineDir, "uncached_decode.int8.onnx").absolutePath,
-                    cachedDecoder = File(moonshineDir, "cached_decode.int8.onnx").absolutePath
-                ),
-                tokens = File(moonshineDir, "tokens.txt").absolutePath,
-                numThreads = 3,
-                provider = "cpu"
+    suspend fun initializeRecognition(enableSpeakerId: Boolean) = withContext(Dispatchers.Default) {
+        initializeVadOnly()
+
+        if (recognizer == null) {
+            val moonshineDir = File(modelsDir, "moonshine")
+            val sttConfig = OfflineRecognizerConfig(
+                modelConfig = OfflineModelConfig(
+                    moonshine = OfflineMoonshineModelConfig(
+                        encoder = File(moonshineDir, "encoder_model.ort").absolutePath,
+                        mergedDecoder = File(moonshineDir, "decoder_model_merged.ort").absolutePath
+                    ),
+                    tokens = File(moonshineDir, "tokens.txt").absolutePath,
+                    numThreads = 3,
+                    provider = "cpu"
+                )
             )
-        )
-        // Optional air-gapped multilingual swap (zero Google SDKs):
-        // Replace moonshine with OfflineWhisperModelConfig(encoder, decoder, language="", task="translate")
-        recognizer = OfflineRecognizer(assetManager = null, config = sttConfig)
+            recognizer = OfflineRecognizer(assetManager = null, config = sttConfig)
+        }
+
+        if (enableSpeakerId && speakerExtractor == null) {
+            val speakerFile = File(modelsDir, "speaker_en.onnx")
+            if (speakerFile.exists() && speakerFile.length() > 0L) {
+                val extractor = SpeakerEmbeddingExtractor(
+                    assetManager = null,
+                    config = SpeakerEmbeddingExtractorConfig(
+                        model = speakerFile.absolutePath,
+                        numThreads = 2,
+                        provider = "cpu"
+                    )
+                )
+                speakerExtractor = extractor
+                speakerManager = SpeakerEmbeddingManager(dim = extractor.dim())
+                speakerCount = 0
+                lastSpeakerLabel = "Speaker 1"
+            }
+        }
+    }
+
+    fun resetSessionState() {
+        vad?.reset()
+        speakerExtractor?.let { ext ->
+            speakerManager?.release()
+            speakerManager = SpeakerEmbeddingManager(dim = ext.dim())
+        }
+        speakerCount = 0
+        lastSpeakerLabel = "Speaker 1"
     }
 
     /**
-     * Fast path executed on the capture thread. Returns speech state and any
-     * completed utterances ready for background STT + translation.
+     * Fast path executed on the capture or batch reader thread.
+     * Returns whether speech is active and any completed utterances.
      */
-    fun acceptAudioForVad(samples: FloatArray, elapsedMs: Long): Pair<Boolean, List<PendingUtterance>> {
+    fun acceptAudioForVad(
+        samples: FloatArray,
+        audioOffsetMs: Long,
+        wallClockMs: Long
+    ): Pair<Boolean, List<PendingUtterance>> {
         val activeVad = vad ?: return false to emptyList()
         activeVad.acceptWaveform(samples)
         val isSpeaking = activeVad.isSpeechDetected()
@@ -114,8 +130,12 @@ class LocalSpeechEngine(private val modelsDir: File) {
             val seg = activeVad.front()
             activeVad.pop()
             if (seg.samples.isNotEmpty()) {
+                val durationMs = (seg.samples.size * 1000L) / 16_000L
+                val startOffsetMs = (audioOffsetMs - durationMs).coerceAtLeast(0L)
+                val startWallMs = (wallClockMs - durationMs).coerceAtLeast(0L)
                 utterances += PendingUtterance(
-                    timestampMs = elapsedMs,
+                    timestampMs = startOffsetMs,
+                    wallClockMs = startWallMs,
                     samples = seg.samples.copyOf()
                 )
             }
@@ -123,10 +143,8 @@ class LocalSpeechEngine(private val modelsDir: File) {
         return isSpeaking to utterances
     }
 
-    /**
-     * Flushes any trailing speech in VAD when recording stops.
-     */
-    fun flushVad(elapsedMs: Long): List<PendingUtterance> {
+    /** Flushes any trailing speech buffered inside VAD at end of stream or stop. */
+    fun flushVad(audioOffsetMs: Long, wallClockMs: Long): List<PendingUtterance> {
         val activeVad = vad ?: return emptyList()
         activeVad.flush()
         val utterances = mutableListOf<PendingUtterance>()
@@ -134,8 +152,12 @@ class LocalSpeechEngine(private val modelsDir: File) {
             val seg = activeVad.front()
             activeVad.pop()
             if (seg.samples.isNotEmpty()) {
+                val durationMs = (seg.samples.size * 1000L) / 16_000L
+                val startOffsetMs = (audioOffsetMs - durationMs).coerceAtLeast(0L)
+                val startWallMs = (wallClockMs - durationMs).coerceAtLeast(0L)
                 utterances += PendingUtterance(
-                    timestampMs = elapsedMs,
+                    timestampMs = startOffsetMs,
+                    wallClockMs = startWallMs,
                     samples = seg.samples.copyOf()
                 )
             }
@@ -143,9 +165,9 @@ class LocalSpeechEngine(private val modelsDir: File) {
         return utterances
     }
 
-    suspend fun transcribeAndTranslate(
+    suspend fun transcribeUtterance(
         utterance: PendingUtterance,
-        onStatus: ((String?) -> Unit)? = null
+        enableSpeakerId: Boolean
     ): TranscriptChunk? = withContext(Dispatchers.Default) {
         val activeStt = recognizer ?: return@withContext null
 
@@ -160,54 +182,62 @@ class LocalSpeechEngine(private val modelsDir: File) {
 
         if (text.isEmpty()) return@withContext null
 
-        val (lang, translated) = translateOfflineIfEnabled(text, onStatus)
+        val speaker = if (enableSpeakerId) identifySpeaker(utterance.samples) else "Speaker 1"
         TranscriptChunk(
             timestampMs = utterance.timestampMs,
-            originalText = text,
-            translatedText = translated,
-            detectedLang = lang
+            wallClockMs = utterance.wallClockMs,
+            speakerLabel = speaker,
+            originalText = text
         )
     }
 
-    private suspend fun translateOfflineIfEnabled(
-        text: String,
-        onStatus: ((String?) -> Unit)?
-    ): Pair<String, String?> {
-        val targetCode = targetLanguageCode ?: return "en" to null
+    private fun identifySpeaker(samples: FloatArray): String {
+        val ext = speakerExtractor ?: return "Speaker 1"
+        val mgr = speakerManager ?: return "Speaker 1"
 
-        val detected = runCatching { langId.identifyLanguage(text).await() }
-            .getOrDefault("und")
-
-        val sourceCode = TranslateLanguage.fromLanguageTag(detected) ?: TranslateLanguage.ENGLISH
-        if (sourceCode == targetCode) return sourceCode to null
-
-        val pairKey = "$sourceCode->$targetCode"
-        val translator = translatorCache.getOrPut(pairKey) {
-            val options = TranslatorOptions.Builder()
-                .setSourceLanguage(sourceCode)
-                .setTargetLanguage(targetCode)
-                .build()
-            Translation.getClient(options)
+        // Very short utterances (< 0.75s) carry weak voiceprint signal; inherit recent speaker
+        if (samples.size < 12_000 && speakerCount > 0) {
+            return lastSpeakerLabel
         }
 
-        val translated = runCatching {
-            onStatus?.invoke("Preparing offline pack ($targetCode)...")
-            translator.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
-            onStatus?.invoke(null)
-            translator.translate(text).await()
-        }.onFailure { err ->
-            onStatus?.invoke("Translation unavailable: ${err.message ?: "offline pack missing"}")
-        }.getOrNull()
+        val stream = ext.createStream()
+        val embedding = try {
+            stream.acceptWaveform(samples, sampleRate = 16000)
+            stream.inputFinished()
+            if (!ext.isReady(stream)) return lastSpeakerLabel
+            ext.compute(stream)
+        } finally {
+            stream.release()
+        }
 
-        return sourceCode to translated
+        if (embedding.isEmpty()) return lastSpeakerLabel
+
+        val matched = mgr.search(embedding, threshold = 0.52f)
+        val label = if (matched.isNotBlank()) {
+            matched
+        } else {
+            speakerCount += 1
+            val nextLabel = "Speaker $speakerCount"
+            mgr.add(nextLabel, embedding)
+            nextLabel
+        }
+        lastSpeakerLabel = label
+        return label
+    }
+
+    /** Frees Moonshine + SpeakerNet RAM after charging batch transcription finishes. */
+    fun releaseRecognitionOnly() {
+        recognizer?.release()
+        speakerExtractor?.release()
+        speakerManager?.release()
+        recognizer = null
+        speakerExtractor = null
+        speakerManager = null
     }
 
     fun release() {
         vad?.release()
-        recognizer?.release()
-        translatorCache.values.forEach { it.close() }
-        translatorCache.clear()
         vad = null
-        recognizer = null
+        releaseRecognitionOnly()
     }
 }

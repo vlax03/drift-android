@@ -16,39 +16,33 @@ data class ModelAsset(
 
 class ModelDownloader(context: Context) {
 
-    val modelsDir = File(context.filesDir, "models").apply { mkdirs() }
+    val modelsDir = File(context.filesDir, "models_v2").apply { mkdirs() }
 
-    // Replace vlax03/drift-android and SHA-256 placeholders using scripts/pack-models.sh
     val requiredAssets = listOf(
         ModelAsset(
             relativePath = "silero_vad.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v1/silero_vad.onnx",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v2/silero_vad.onnx",
             expectedSha256 = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
         ),
         ModelAsset(
-            relativePath = "moonshine/preprocess.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v1/preprocess.onnx",
-            expectedSha256 = "f33addce61a143460fe753b5ee5b7db255e5140b5b779c065b94f6c83ff0bf4e"
+            relativePath = "moonshine/encoder_model.ort",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v2/encoder_model.ort",
+            expectedSha256 = "7c66495948d0d08ec1af454cd4b5514862ae6511e94712a60e6d83eaec8dc8cf"
         ),
         ModelAsset(
-            relativePath = "moonshine/encode.int8.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v1/encode.int8.onnx",
-            expectedSha256 = "8774dfba578de027ec6595c2c654a0836434489bc963a0db124a7f181f571acb"
-        ),
-        ModelAsset(
-            relativePath = "moonshine/uncached_decode.int8.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v1/uncached_decode.int8.onnx",
-            expectedSha256 = "216737000dd5881a17aa043f6bbd286add33e4c3b0ae257153e2ec15438bdc41"
-        ),
-        ModelAsset(
-            relativePath = "moonshine/cached_decode.int8.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v1/cached_decode.int8.onnx",
-            expectedSha256 = "2aff28bba6a03d8dcf5c9feac45462629bae37317442299f28115ad09da773f6"
+            relativePath = "moonshine/decoder_model_merged.ort",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v2/decoder_model_merged.ort",
+            expectedSha256 = "d9d7b333af34bc552580576ddcf248a1c6c839e0d3b43b09afb9376ed009899d"
         ),
         ModelAsset(
             relativePath = "moonshine/tokens.txt",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v1/tokens.txt",
-            expectedSha256 = "1165c2aeb9f72f457a83be2d459a09054f27490acd9b41bd43794dfd25e296ea"
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v2/tokens.txt",
+            expectedSha256 = "2870d843e14c1e187bf1913a521562a63b53933814bd7f2145120468f494a049"
+        ),
+        ModelAsset(
+            relativePath = "speaker_en.onnx",
+            url = "https://github.com/vlax03/drift-android/releases/download/models-v2/speaker_en.onnx",
+            expectedSha256 = "d204dc8aac0014b8543f05fc8e310510c7022bc65b6452c203ec205ef7a66b23"
         )
     )
 

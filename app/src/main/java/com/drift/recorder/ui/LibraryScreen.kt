@@ -21,18 +21,24 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -51,6 +57,11 @@ import androidx.compose.ui.unit.sp
 import com.drift.recorder.audio.PlaybackState
 import com.drift.recorder.data.RecordingEntity
 import com.drift.recorder.data.SegmentEntity
+import com.drift.recorder.data.SyncStatus
+import com.drift.recorder.data.TranscriptionStatus
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
 
 @Composable
@@ -64,9 +75,56 @@ fun LibraryScreen(
     onSelectRecording: (RecordingEntity) -> Unit,
     onDeleteRecording: (RecordingEntity) -> Unit,
     onTogglePlay: () -> Unit,
-    onSeek: (Long) -> Unit
+    onSeek: (Long) -> Unit,
+    onTranscribeNow: () -> Unit,
+    onRenameSpeaker: (recordingId: String, oldLabel: String, newLabel: String) -> Unit,
+    onShareText: (RecordingEntity, List<SegmentEntity>) -> Unit,
+    onExportCsv: (RecordingEntity, List<SegmentEntity>) -> Unit
 ) {
     var showSearch by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var renameInput by remember { mutableStateOf("") }
+
+    renameTarget?.let { (recordingId, oldLabel) ->
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            containerColor = DriftColors.CanvasWhite,
+            title = {
+                Text(
+                    text = "Rename $oldLabel",
+                    color = DriftColors.InkBlack,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            text = {
+                OutlinedTextField(
+                    value = renameInput,
+                    onValueChange = { renameInput = it },
+                    singleLine = true,
+                    placeholder = { Text("Enter name (e.g. Alex)") }
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val cleaned = renameInput.trim()
+                        if (cleaned.isNotEmpty() && cleaned != oldLabel) {
+                            onRenameSpeaker(recordingId, oldLabel, cleaned)
+                        }
+                        renameTarget = null
+                    }
+                ) {
+                    Text("SAVE", color = DriftColors.BlueInk, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) {
+                    Text("CANCEL", color = DriftColors.InkBlack)
+                }
+            }
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -95,7 +153,7 @@ fun LibraryScreen(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = onSearchChange,
-                placeholder = { Text("Search transcripts...", fontSize = 14.sp) },
+                placeholder = { Text("Search transcripts or speakers...", fontSize = 14.sp) },
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = DriftColors.InkBlack,
@@ -112,7 +170,7 @@ fun LibraryScreen(
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(0.42f)
+                .weight(0.40f)
         ) {
             items(recordings, key = { it.id }) { item ->
                 val isSelected = selectedRecording?.id == item.id
@@ -120,7 +178,7 @@ fun LibraryScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clickable { onSelectRecording(item) }
-                        .padding(vertical = 14.dp),
+                        .padding(vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (isSelected) {
@@ -131,13 +189,35 @@ fun LibraryScreen(
                         )
                         Spacer(Modifier.width(10.dp))
                     }
-                    Text(
-                        text = item.title,
-                        color = DriftColors.InkBlack,
-                        fontSize = 15.sp,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = item.title,
+                            color = DriftColors.InkBlack,
+                            fontSize = 15.sp,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = statusBadge(item),
+                                color = DriftColors.BlueInk,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.6.sp
+                            )
+                            if (item.syncStatus == SyncStatus.SYNCED) {
+                                Icon(
+                                    Icons.Default.CloudDone,
+                                    contentDescription = "Synced",
+                                    tint = DriftColors.BlueInk,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                        }
+                    }
                     Text(
                         text = formatMs(item.durationMs),
                         color = DriftColors.InkBlack.copy(alpha = 0.65f),
@@ -167,80 +247,141 @@ fun LibraryScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.58f),
+                    .weight(0.60f),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "Select a recording to play & search",
+                    text = "Select a recording to review, rename speakers, or export",
                     color = DriftColors.InkBlack.copy(alpha = 0.5f),
-                    fontSize = 14.sp
+                    fontSize = 13.sp
                 )
             }
         } else {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(0.58f)
-                    .padding(top = 14.dp)
+                    .weight(0.60f)
+                    .padding(top = 12.dp)
             ) {
-                Text(
-                    text = selectedRecording.title,
-                    color = DriftColors.InkBlack,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-
-                Spacer(Modifier.height(10.dp))
-
-                MinimalWaveformScrubber(
-                    progress = if (playback.durationMs > 0) {
-                        (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f)
-                    } else 0f,
-                    seed = selectedRecording.id.hashCode(),
-                    onScrubFraction = { frac -> onSeek((frac * playback.durationMs).toLong()) },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp)
-                )
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    Text(
-                        text = "${formatMs(playback.positionMs)} / ${formatMs(playback.durationMs)}",
-                        color = DriftColors.InkBlack.copy(alpha = 0.6f),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp
-                    )
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.Center,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = { onSeek((playback.positionMs - 10_000L).coerceAtLeast(0L)) }) {
-                        Icon(Icons.Default.SkipPrevious, contentDescription = "Back 10s", tint = DriftColors.InkBlack)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = selectedRecording.title,
+                            color = DriftColors.InkBlack,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (!selectedRecording.validationSummary.isNullOrBlank()) {
+                            Text(
+                                text = selectedRecording.validationSummary,
+                                color = DriftColors.BlueInk,
+                                fontSize = 11.sp
+                            )
+                        }
                     }
-                    Spacer(Modifier.width(12.dp))
-                    IconButton(onClick = onTogglePlay) {
-                        Icon(
-                            imageVector = if (playback.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = "Play/Pause",
-                            tint = DriftColors.InkBlack,
-                            modifier = Modifier.size(32.dp)
+                    Row {
+                        IconButton(
+                            onClick = { onShareText(selectedRecording, segments) },
+                            enabled = segments.isNotEmpty()
+                        ) {
+                            Icon(Icons.Default.Share, contentDescription = "Share Text", tint = DriftColors.InkBlack)
+                        }
+                        IconButton(
+                            onClick = { onExportCsv(selectedRecording, segments) },
+                            enabled = segments.isNotEmpty()
+                        ) {
+                            Icon(Icons.Default.TableChart, contentDescription = "Export CSV", tint = DriftColors.InkBlack)
+                        }
+                    }
+                }
+
+                if (!selectedRecording.audioDeleted) {
+                    Spacer(Modifier.height(8.dp))
+                    MinimalWaveformScrubber(
+                        progress = if (playback.durationMs > 0) {
+                            (playback.positionMs.toFloat() / playback.durationMs).coerceIn(0f, 1f)
+                        } else 0f,
+                        seed = selectedRecording.id.hashCode(),
+                        onScrubFraction = { frac -> onSeek((frac * playback.durationMs).toLong()) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(40.dp)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (selectedRecording.transcriptionStatus == TranscriptionStatus.PENDING_CHARGE ||
+                            selectedRecording.transcriptionStatus == TranscriptionStatus.NEEDS_REVIEW
+                        ) {
+                            TextButton(onClick = onTranscribeNow) {
+                                Text(
+                                    text = "TRANSCRIBE NOW",
+                                    color = DriftColors.BlueInk,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        } else {
+                            Spacer(Modifier.width(1.dp))
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { onSeek((playback.positionMs - 10_000L).coerceAtLeast(0L)) },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(Icons.Default.SkipPrevious, contentDescription = "Back 10s", tint = DriftColors.InkBlack)
+                            }
+                            IconButton(
+                                onClick = onTogglePlay,
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (playback.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = "Play/Pause",
+                                    tint = DriftColors.InkBlack
+                                )
+                            }
+                            IconButton(
+                                onClick = { onSeek(playback.positionMs + 10_000L) },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(Icons.Default.SkipNext, contentDescription = "Forward 10s", tint = DriftColors.InkBlack)
+                            }
+                        }
+
+                        Text(
+                            text = "${formatMs(playback.positionMs)} / ${formatMs(playback.durationMs)}",
+                            color = DriftColors.InkBlack.copy(alpha = 0.6f),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp
                         )
                     }
-                    Spacer(Modifier.width(12.dp))
-                    IconButton(onClick = { onSeek(playback.positionMs + 10_000L) }) {
-                        Icon(Icons.Default.SkipNext, contentDescription = "Forward 10s", tint = DriftColors.InkBlack)
+                } else {
+                    Surface(
+                        color = DriftColors.IceWash,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = "Original audio safely deleted after validation (${formatBytes(selectedRecording.audioBytesFreed)} freed) · Tap any speaker label to rename",
+                            color = DriftColors.InkBlack,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
                     }
                 }
 
                 val activeIndex = segments.indexOfLast { it.timestampMs <= playback.positionMs }
+                val clockFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.US) }
 
                 LazyColumn(
                     modifier = Modifier
@@ -249,7 +390,10 @@ fun LibraryScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     itemsIndexed(segments, key = { _, seg -> seg.id }) { idx, seg ->
-                        val isHighlighted = idx == activeIndex && playback.activeRecordingId == selectedRecording.id
+                        val isHighlighted = !selectedRecording.audioDeleted &&
+                            idx == activeIndex &&
+                            playback.activeRecordingId == selectedRecording.id
+                        val wallMs = if (seg.wallClockMs > 0L) seg.wallClockMs else (selectedRecording.createdAtMs + seg.timestampMs)
 
                         Column(
                             modifier = Modifier
@@ -258,30 +402,62 @@ fun LibraryScreen(
                                     color = if (isHighlighted) DriftColors.IceWash else DriftColors.CanvasWhite,
                                     shape = RoundedCornerShape(6.dp)
                                 )
-                                .clickable { onSeek(seg.timestampMs) }
+                                .clickable(enabled = !selectedRecording.audioDeleted) { onSeek(seg.timestampMs) }
                                 .padding(horizontal = 10.dp, vertical = 8.dp)
                         ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = seg.speakerLabel.uppercase(),
+                                    color = DriftColors.BlueInk,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.7.sp,
+                                    modifier = Modifier.clickable {
+                                        renameInput = seg.speakerLabel
+                                        renameTarget = selectedRecording.id to seg.speakerLabel
+                                    }
+                                )
+                                Text(
+                                    text = clockFmt.format(Date(wallMs)),
+                                    color = DriftColors.InkBlack.copy(alpha = 0.45f),
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp
+                                )
+                            }
+                            Spacer(Modifier.height(3.dp))
                             Text(
                                 text = seg.originalText,
                                 color = DriftColors.InkBlack,
                                 fontSize = 14.sp,
                                 lineHeight = 20.sp
                             )
-                            if (!seg.translatedText.isNullOrBlank()) {
-                                Spacer(Modifier.height(2.dp))
-                                Text(
-                                    text = seg.translatedText,
-                                    color = DriftColors.BlueInk,
-                                    fontSize = 13.sp,
-                                    lineHeight = 18.sp
-                                )
-                            }
                         }
                     }
                 }
             }
         }
     }
+}
+
+private fun statusBadge(item: RecordingEntity): String = when (item.transcriptionStatus) {
+    TranscriptionStatus.PENDING_CHARGE -> "WAITING FOR CHARGER"
+    TranscriptionStatus.TRANSCRIBING -> "TRANSCRIBING..."
+    TranscriptionStatus.NEEDS_REVIEW -> "NEEDS REVIEW · AUDIO KEPT"
+    TranscriptionStatus.VERIFIED -> if (item.audioDeleted) {
+        "VERIFIED · TEXT ONLY (${formatBytes(item.audioBytesFreed)} FREED)"
+    } else {
+        "VERIFIED · AUDIO KEPT"
+    }
+    else -> "RECORDING"
+}
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes < 1024L * 1024L) return "${(bytes / 1024L).coerceAtLeast(1L)} KB"
+    return "%.1f MB".format(bytes / (1024.0 * 1024.0))
 }
 
 @Composable
