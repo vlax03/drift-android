@@ -59,30 +59,34 @@ jobs:
       - name: Build bundled debug APK
         run: ./gradlew assembleDebug
 
-      - name: Package V4.3 Bundled MVP APK & checksum
+      - name: Package v0.5.0 Bundled MVP APK & checksum
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.4.3-mvp.apk
-          (cd dist && sha256sum drift-v0.4.3-mvp.apk > SHA256SUMS.txt)
-          ls -lh dist/drift-v0.4.3-mvp.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.5.0-mvp.apk
+          (cd dist && sha256sum drift-v0.5.0-mvp.apk > SHA256SUMS.txt)
+          ls -lh dist/drift-v0.5.0-mvp.apk
           cat dist/SHA256SUMS.txt
 
-      - name: Publish v0.4.3 (V4.3 Offline-Bundled MVP)
+      - name: Publish v0.5.0 (Local Summarizer, Auto-Transcribe & Google Workspace Hub)
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v0.4.3
-          name: Drift v0.4.3 (V4.3 Offline-Bundled Standard Model + Homepage Model Switch)
+          tag_name: v0.5.0
+          name: Drift v0.5.0 (Local Summarizer, Auto-Transcribe & Google Workspace Hub)
           prerelease: true
           body: |
-            Minimalist **V4.3 MVP (`v0.4.3`)** for Android 10+ (`arm64-v8a`), English-only & 100% offline out of the box.
+            Minimalist **V5 MVP (`v0.5.0`)** for Android 10+ (`arm64-v8a`), English-only & 100% offline out of the box with bundled Standard models.
 
-            ### What's New in `v0.4.3`
-            - **Standard Offline Speech Suite Bundled Inside the APK (~830 MB APK):**
-              - Includes Silero VAD, NVIDIA Parakeet TDT 0.6B v2 INT8, Pyannote Segmentation 3.0, 3D-Speaker ERes2Net EN, and VoxLock INT8 pre-bundled inside the APK (`noCompress`).
-              - Unpacks locally in ~2–3 seconds on first launch with **zero internet required** — ready to record & transcribe immediately after install.
-              - Uninstalling the app cleanly deletes both the APK and all unpacked/downloaded models.
-            - **Homepage `STD | HEAVY` Model Switch & Heavy Model Notice:**
-              - Moved the **Accuracy model (`STD` / `HEAVY`)** toggle switch, `?` explanation bubble, optional **Heavy FP16 (>1 GB RAM)** notice, one-tap download progress, and one-tap **REMOVE HEAVY** action directly onto the Capture homepage (removed from Settings).
+            ### What's New in `v0.5.0`
+            - **Auto-Transcription After Capture (Battery & Cellular by Default):**
+              - Immediately starts full diarization + transcription after saving a recording—works on battery, cellular data, or offline without waiting for a charger or tapping Transcribe.
+            - **100% Local On-Device Meeting Summarizer ($0, Offline):**
+              - Automatically extracts **What Was Discussed**, **Key Decisions**, **Party-Attributed Action Items** (with tappable Done checkboxes & audio seek), and **Resolved Calendar Deadlines** (*"by Friday"*, *"tomorrow by 3pm"*, *"next Monday"*, *"EOW"*) directly on your phone.
+            - **Upgraded $0 Google Workspace Hub:**
+              - Guided 3-step setup right inside **Settings** with **COPY SCRIPT**, **SEND TO LAPTOP**, and **TEST** connection check.
+              - Automatically maintains **`Meetings`**, **`Action_Items`** (with checkboxes), **`People`** tabs, formatted **Google Docs** per meeting, and **`Drift_Master_Brief.md`** in Drive.
+            - **Built-in Wi-Fi Laptop Bridge & Library Filters:**
+              - Toggle **Open on laptop (Wi-Fi Bridge)** in Settings for instant PIN-protected laptop browser access (filter by Person/Tag/Date, download CSV/Markdown, or copy filtered AI prompt packs for Claude/ChatGPT/Gemini).
+              - Added **Date / Tag / Person** filters, **Batch Filtered CSV Export**, **Share Summary**, and **Send to Claude / AI** inside Library.
           files: |
-            dist/drift-v0.4.3-mvp.apk
+            dist/drift-v0.5.0-mvp.apk
             dist/SHA256SUMS.txt
