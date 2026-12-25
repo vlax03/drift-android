@@ -557,6 +557,9 @@ class MainActivity : ComponentActivity() {
                         onShareAiPromptPack = { rec, segs, sum, acts ->
                             TranscriptExporter.shareAiPromptPack(this@MainActivity, rec, segs, sum, acts)
                         },
+                        onEmailMeeting = { rec, segs, sum, acts ->
+                            TranscriptExporter.emailSingleMeeting(this@MainActivity, rec, segs, sum, acts)
+                        },
                         onExportCsv = { rec, segs ->
                             TranscriptExporter.shareCsvFile(this@MainActivity, rec, segs)
                         },
@@ -576,6 +579,22 @@ class MainActivity : ComponentActivity() {
                                         subject = "Drift Meetings Summary (${filteredRecs.size})",
                                         csvContent = csv,
                                         chooserTitle = "Export Filtered Meetings CSV"
+                                    )
+                                }
+                            }
+                        },
+                        onEmailFilteredBatch = { filteredRecs ->
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                val summariesById = db.dao().getAllSummariesOnce().associateBy { it.recordingId }
+                                val actionsByRec = db.dao().getAllActionItemsOnce().groupBy { it.recordingId }
+                                val segmentsByRec = filteredRecs.associate { it.id to db.dao().getSegmentsOnce(it.id) }
+                                withContext(Dispatchers.Main) {
+                                    TranscriptExporter.emailFilteredBatch(
+                                        context = this@MainActivity,
+                                        recordings = filteredRecs,
+                                        summariesById = summariesById,
+                                        actionsByRecordingId = actionsByRec,
+                                        segmentsByRecordingId = segmentsByRec
                                     )
                                 }
                             }
