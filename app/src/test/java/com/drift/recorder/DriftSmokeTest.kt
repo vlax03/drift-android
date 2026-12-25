@@ -713,4 +713,49 @@ class DriftSmokeTest {
         assertTrue(batchCsv.startsWith("Date,Time,Title,Tag,Participants,Summary,Decisions,Action Items"))
         assertTrue(batchCsv.contains("\"Client Kickoff\""))
     }
+
+    @Test
+    fun structuredTxtEmailFormatterProducesCleanSingleAndBatchDossiers() {
+        val meetingMs = java.time.ZonedDateTime.of(
+            2026, 12, 24, 15, 30, 0, 0, java.time.ZoneOffset.UTC
+        ).toInstant().toEpochMilli()
+
+        val rec = RecordingEntity(
+            id = "rec-email-1",
+            title = "Site Inspection Review",
+            createdAtMs = meetingMs,
+            durationMs = 125_000L,
+            speechDurationMs = 95_000L,
+            inputSource = "PHONE MIC",
+            tagLabel = "Field"
+        )
+        val segs = listOf(
+            SegmentEntity(1, rec.id, 1_000L, meetingMs + 1_000L, "Alex", "We agreed to replace the east gate valve."),
+            SegmentEntity(2, rec.id, 10_000L, meetingMs + 10_000L, "Alex", "I'll send the updated estimate by Friday. Can you confirm the site access pass tomorrow?")
+        )
+        val sumResult = com.drift.recorder.ai.LocalMeetingSummarizer.summarize(rec, segs, java.time.ZoneOffset.UTC)
+
+        val singleTxt = TranscriptExporter.formatStructuredTxt(rec, segs, sumResult.summary, sumResult.actionItems)
+        assertTrue(singleTxt.contains("SITE INSPECTION REVIEW"))
+        assertTrue(singleTxt.contains("WHAT WAS DISCUSSED"))
+        assertTrue(singleTxt.contains("DECISIONS & AGREEMENTS"))
+        assertTrue(singleTxt.contains("ACTION ITEMS & DEADLINES (BY PARTY)"))
+        assertTrue(singleTxt.contains("[Alex]"))
+        assertTrue(singleTxt.contains("FULL TRANSCRIPT"))
+        assertTrue(singleTxt.contains("Generated locally by Drift"))
+
+        val emailBody = TranscriptExporter.formatEmailBodyPreview(rec, sumResult.summary, sumResult.actionItems)
+        assertTrue(emailBody.contains("Attached is the structured .txt meeting report"))
+        assertTrue(emailBody.contains("Action Items:"))
+
+        val batchTxt = TranscriptExporter.formatBatchStructuredTxt(
+            recordings = listOf(rec),
+            summariesById = mapOf(rec.id to sumResult.summary),
+            actionsByRecordingId = mapOf(rec.id to sumResult.actionItems),
+            segmentsByRecordingId = mapOf(rec.id to segs)
+        )
+        assertTrue(batchTxt.contains("DRIFT FIELD MEETINGS REPORT (1 MEETING)"))
+        assertTrue(batchTxt.contains("MASTER ACTION ITEMS & DEADLINES"))
+        assertTrue(batchTxt.contains("MEETING 1 OF 1"))
+    }
 }

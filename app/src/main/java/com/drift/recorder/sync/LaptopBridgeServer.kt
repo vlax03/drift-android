@@ -187,6 +187,23 @@ class LaptopBridgeServer(context: Context) {
                     )
                 }
 
+                "/api/report.txt" -> {
+                    val segmentsByRec = recordings.associate { it.id to dao.getSegmentsOnce(it.id) }
+                    val txt = TranscriptExporter.formatBatchStructuredTxt(
+                        recordings = recordings,
+                        summariesById = summariesById,
+                        actionsByRecordingId = actionsByRec,
+                        segmentsByRecordingId = segmentsByRec
+                    )
+                    writeResponse(
+                        client,
+                        200,
+                        "text/plain; charset=utf-8",
+                        txt,
+                        extraHeaders = mapOf("Content-Disposition" to "attachment; filename=\"drift-report.txt\"")
+                    )
+                }
+
                 else -> writeResponse(client, 404, "text/plain; charset=utf-8", "Not Found")
             }
         }
@@ -382,6 +399,7 @@ class LaptopBridgeServer(context: Context) {
   <div><span class="brand">DRIFT</span> <span class="sub">LAPTOP BRIDGE · LOCAL WI-FI</span></div>
   <div id="hdrActions" class="bar hidden" style="margin:0">
     <button class="blue" onclick="copyAiPack()">Copy Filtered AI Prompt Pack</button>
+    <button class="ghost" onclick="downloadTxt()">Structured .TXT</button>
     <button class="ghost" onclick="downloadCsv('meetings')">Meetings CSV</button>
     <button class="ghost" onclick="downloadCsv('actions')">Action Items CSV</button>
     <button class="ghost" onclick="downloadBrief()">Markdown Brief</button>
@@ -511,6 +529,9 @@ function downloadCsv(kind) {
 }
 function downloadBrief() {
   window.location = '/api/brief.md?pin=' + encodeURIComponent(PIN);
+}
+function downloadTxt() {
+  window.location = '/api/report.txt?pin=' + encodeURIComponent(PIN);
 }
 async function copyAiPack() {
   const list = filteredMeetings();

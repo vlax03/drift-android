@@ -59,34 +59,29 @@ jobs:
       - name: Build bundled debug APK
         run: ./gradlew assembleDebug
 
-      - name: Package v0.5.0 Bundled MVP APK & checksum
+      - name: Package v0.5.1 Bundled MVP APK & checksum
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.5.0-mvp.apk
-          (cd dist && sha256sum drift-v0.5.0-mvp.apk > SHA256SUMS.txt)
-          ls -lh dist/drift-v0.5.0-mvp.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.5.1-mvp.apk
+          (cd dist && sha256sum drift-v0.5.1-mvp.apk > SHA256SUMS.txt)
+          ls -lh dist/drift-v0.5.1-mvp.apk
           cat dist/SHA256SUMS.txt
 
-      - name: Publish v0.5.0 (Local Summarizer, Auto-Transcribe & Google Workspace Hub)
+      - name: Publish v0.5.1 (Structured .TXT Email Export + Local Summarizer)
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v0.5.0
-          name: Drift v0.5.0 (Local Summarizer, Auto-Transcribe & Google Workspace Hub)
+          tag_name: v0.5.1
+          name: Drift v0.5.1 (Email Structured .TXT + Local Summarizer & Workspace Hub)
           prerelease: true
           body: |
-            Minimalist **V5 MVP (`v0.5.0`)** for Android 10+ (`arm64-v8a`), English-only & 100% offline out of the box with bundled Standard models.
+            Minimalist **V5.1 MVP (`v0.5.1`)** for Android 10+ (`arm64-v8a`), English-only & 100% offline out of the box with bundled Standard models.
 
-            ### What's New in `v0.5.0`
-            - **Auto-Transcription After Capture (Battery & Cellular by Default):**
-              - Immediately starts full diarization + transcription after saving a recording—works on battery, cellular data, or offline without waiting for a charger or tapping Transcribe.
-            - **100% Local On-Device Meeting Summarizer ($0, Offline):**
-              - Automatically extracts **What Was Discussed**, **Key Decisions**, **Party-Attributed Action Items** (with tappable Done checkboxes & audio seek), and **Resolved Calendar Deadlines** (*"by Friday"*, *"tomorrow by 3pm"*, *"next Monday"*, *"EOW"*) directly on your phone.
-            - **Upgraded $0 Google Workspace Hub:**
-              - Guided 3-step setup right inside **Settings** with **COPY SCRIPT**, **SEND TO LAPTOP**, and **TEST** connection check.
-              - Automatically maintains **`Meetings`**, **`Action_Items`** (with checkboxes), **`People`** tabs, formatted **Google Docs** per meeting, and **`Drift_Master_Brief.md`** in Drive.
-            - **Built-in Wi-Fi Laptop Bridge & Library Filters:**
-              - Toggle **Open on laptop (Wi-Fi Bridge)** in Settings for instant PIN-protected laptop browser access (filter by Person/Tag/Date, download CSV/Markdown, or copy filtered AI prompt packs for Claude/ChatGPT/Gemini).
-              - Added **Date / Tag / Person** filters, **Batch Filtered CSV Export**, **Share Summary**, and **Send to Claude / AI** inside Library.
+            ### What's New in `v0.5.1`
+            - **Send via Email with Structured `.txt` Attachment:**
+              - Tap **EMAIL .TXT** (or the Mail icon) on any meeting in Library to open your email app with a concise summary preview in the body and a cleanly formatted `.txt` file attached (Metadata, What Was Discussed, Key Points, Decisions, Action Items & Deadlines grouped by Party, and Full Transcript).
+              - Tap the **Mail** icon in the Library header to email **all currently filtered meetings** (by Person, Tag, or Date) as a single structured `.txt` dossier with a Master Action Items rollup at the top.
+              - Added **Structured .TXT** download button to the Wi-Fi Laptop Bridge.
+            - Includes all `v0.5.0` features: automatic post-capture transcription on battery & cellular, 100% local on-device summarizer, upgraded $0 Google Workspace Hub, and Wi-Fi Laptop Bridge.
           files: |
-            dist/drift-v0.5.0-mvp.apk
+            dist/drift-v0.5.1-mvp.apk
             dist/SHA256SUMS.txt

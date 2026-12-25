@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Pause
@@ -134,8 +135,10 @@ fun LibraryScreen(
     onShareText: (RecordingEntity, List<SegmentEntity>, MeetingSummaryEntity?, List<ActionItemEntity>) -> Unit,
     onShareSummaryMarkdown: (RecordingEntity, MeetingSummaryEntity?, List<ActionItemEntity>) -> Unit,
     onShareAiPromptPack: (RecordingEntity, List<SegmentEntity>, MeetingSummaryEntity?, List<ActionItemEntity>) -> Unit,
+    onEmailMeeting: (RecordingEntity, List<SegmentEntity>, MeetingSummaryEntity?, List<ActionItemEntity>) -> Unit,
     onExportCsv: (RecordingEntity, List<SegmentEntity>) -> Unit,
-    onExportFilteredBatchCsv: (List<RecordingEntity>) -> Unit
+    onExportFilteredBatchCsv: (List<RecordingEntity>) -> Unit,
+    onEmailFilteredBatch: (List<RecordingEntity>) -> Unit
 ) {
     var showSearch by remember { mutableStateOf(false) }
     var selectedTagFilter by remember { mutableStateOf<String?>(null) }
@@ -513,6 +516,14 @@ fun LibraryScreen(
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (displayedRecordings.isNotEmpty()) {
+                    IconButton(onClick = { onEmailFilteredBatch(displayedRecordings) }) {
+                        Icon(
+                            Icons.Default.Email,
+                            contentDescription = "Email filtered meetings (.txt)",
+                            tint = DriftColors.BlueInk,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                     IconButton(onClick = { onExportFilteredBatchCsv(displayedRecordings) }) {
                         Icon(
                             Icons.Default.TableChart,
@@ -935,6 +946,19 @@ fun LibraryScreen(
                                     if (expandedSegments.isNotEmpty()) {
                                         IconButton(
                                             onClick = {
+                                                onEmailMeeting(item, expandedSegments, expandedSummary, expandedActionItems)
+                                            },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Email,
+                                                contentDescription = "Email meeting (.txt)",
+                                                tint = DriftColors.BlueInk,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = {
                                                 onShareAiPromptPack(item, expandedSegments, expandedSummary, expandedActionItems)
                                             },
                                             modifier = Modifier.size(32.dp)
@@ -1206,25 +1230,44 @@ fun LibraryScreen(
 
                                                 Row(
                                                     modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                                 ) {
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            onEmailMeeting(item, expandedSegments, expandedSummary, expandedActionItems)
+                                                        },
+                                                        border = BorderStroke(1.dp, DriftColors.InkBlack),
+                                                        shape = RoundedCornerShape(18.dp),
+                                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .height(32.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "EMAIL .TXT",
+                                                            color = DriftColors.InkBlack,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            letterSpacing = 0.5.sp
+                                                        )
+                                                    }
                                                     OutlinedButton(
                                                         onClick = {
                                                             onShareSummaryMarkdown(item, expandedSummary, expandedActionItems)
                                                         },
                                                         border = BorderStroke(1.dp, DriftColors.Hairline),
                                                         shape = RoundedCornerShape(18.dp),
-                                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                                         modifier = Modifier
                                                             .weight(1f)
                                                             .height(32.dp)
                                                     ) {
                                                         Text(
-                                                            text = "SHARE SUMMARY",
+                                                            text = "SHARE",
                                                             color = DriftColors.InkBlack,
                                                             fontSize = 10.sp,
                                                             fontWeight = FontWeight.SemiBold,
-                                                            letterSpacing = 0.6.sp
+                                                            letterSpacing = 0.5.sp
                                                         )
                                                     }
                                                     OutlinedButton(
@@ -1233,17 +1276,17 @@ fun LibraryScreen(
                                                         },
                                                         border = BorderStroke(1.dp, DriftColors.BlueInk),
                                                         shape = RoundedCornerShape(18.dp),
-                                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                                         modifier = Modifier
                                                             .weight(1f)
                                                             .height(32.dp)
                                                     ) {
                                                         Text(
-                                                            text = "SEND TO CLAUDE / AI",
+                                                            text = "AI PROMPT",
                                                             color = DriftColors.BlueInk,
                                                             fontSize = 10.sp,
                                                             fontWeight = FontWeight.SemiBold,
-                                                            letterSpacing = 0.6.sp
+                                                            letterSpacing = 0.5.sp
                                                         )
                                                     }
                                                 }
