@@ -52,7 +52,6 @@ class ChargingTranscriptionWorker(
         val db = DriftDatabase.get(applicationContext)
         val dao = db.dao()
         val cryptoStore = CryptoAudioStore.get(applicationContext)
-        val settings = DriftSettingsStore(applicationContext).current
         val downloader = ModelDownloader(applicationContext)
 
         if (!downloader.areModelsReady()) {
@@ -60,126 +59,152 @@ class ChargingTranscriptionWorker(
         }
 
         val targetId = inputData.getString(KEY_RECORDING_ID)
-        val targets: List<RecordingEntity> = if (!targetId.isNullOrBlank()) {
-            listOfNotNull(dao.getRecordingById(targetId))
-        } else {
-            dao.getPendingTranscriptions()
-        }
-
-        if (targets.isEmpty()) return@withLock Result.success()
-
         val diarizer = ConversationDiarizer(downloader.modelsDir, applicationContext.cacheDir)
+        val processedIds = mutableSetOf<String>()
         var currentRecordingId: String? = null
+
         try {
-            runCatching {
-                setForeground(
-                    buildForegroundInfo(
-                        if (targets.size == 1) "Transcribing ${targets[0].title}..."
-                        else "Preparing local transcription (${targets.size} queued)..."
-                    )
-                )
-            }
-
-            targets.forEachIndexed { idx, rec ->
-                if (isStopped) return@withLock Result.retry()
-
-                if (!cryptoStore.hasAudioFile(rec.id)) {
-                    dao.updateTranscriptionResult(
-                        id = rec.id,
-                        status = TranscriptionStatus.NEEDS_REVIEW,
-                        summary = "Audio file missing before transcription",
-                        audioDeleted = true,
-                        audioBytesFreed = 0L,
-                        syncStatus = SyncStatus.NOT_SYNCED
-                    )
-                    return@forEachIndexed
+            while (!isStopped) {
+                val settings = DriftSettingsStore(applicationContext).current
+                val targets: List<RecordingEntity> = if (!targetId.isNullOrBlank()) {
+                    if (targetId in processedIds) emptyList()
+                    else listOfNotNull(dao.getRecordingById(targetId))
+                } else {
+                    dao.getPendingTranscriptions().filterNot { it.id in processedIds }
                 }
 
-                currentRecordingId = rec.id
-                dao.updateStatus(rec.id, TranscriptionStatus.TRANSCRIBING)
+                if (targets.isEmpty()) break
+
                 runCatching {
                     setForeground(
-                        buildForegroundInfo("Diarizing & transcribing ${idx + 1}/${targets.size}: ${rec.title}")
+                        buildForegroundInfo(
+                            if (targets.size == 1) "Transcribing ${targets[0].title}..."
+                            else "Preparing local transcription (${targets.size} queued)..."
+                        )
                     )
                 }
 
-                val timeline = cryptoStore.readTimelineIndex(rec.id)
-                val (completedFully, produced, totalAudioSamples) = processEncryptedRecordingInWindows(
-                    recording = rec,
-                    timeline = timeline,
-                    cryptoStore = cryptoStore,
-                    diarizer = diarizer,
-                    settings = settings
-                )
+                targets.forEachIndexed { idx, rec ->
+                    if (isStopped) return@withLock Result.retry()
+                    processedIds += rec.id
 
-                // CRITICAL: Never save partial results or delete audio if stopped mid-file
-                if (!completedFully || isStopped) {
-                    dao.updateStatus(rec.id, TranscriptionStatus.PENDING_CHARGE)
-                    currentRecordingId = null
-                    return@withLock Result.retry()
-                }
-
-                dao.deleteSegmentsForRecording(rec.id)
-                if (produced.isNotEmpty()) {
-                    dao.insertSegments(produced)
-                }
-
-                val persisted = dao.getSegmentsOnce(rec.id)
-                if (totalAudioSamples == 0L) {
-                    dao.updateTranscriptionResult(
-                        id = rec.id,
-                        status = TranscriptionStatus.VERIFIED,
-                        summary = "No speech audio captured",
-                        audioDeleted = false,
-                        audioBytesFreed = 0L,
-                        syncStatus = SyncStatus.NOT_SYNCED
-                    )
-                    currentRecordingId = null
-                    return@forEachIndexed
-                }
-
-                val effectiveSpeechMs = if (rec.speechDurationMs > 0L) {
-                    rec.speechDurationMs
-                } else {
-                    (totalAudioSamples * 1000L) / 16_000L
-                }
-                val validation = TranscriptValidator.validate(persisted, effectiveSpeechMs)
-
-                if (validation.isValid) {
-                    val freedBytes = if (settings.autoDeleteAudioAfterValidation) {
-                        cryptoStore.deleteRecording(rec.id)
-                    } else {
-                        0L
+                    if (!cryptoStore.hasAudioFile(rec.id)) {
+                        dao.updateTranscriptionResult(
+                            id = rec.id,
+                            status = TranscriptionStatus.NEEDS_REVIEW,
+                            summary = "Audio file missing before transcription",
+                            audioDeleted = true,
+                            audioBytesFreed = 0L,
+                            syncStatus = SyncStatus.NOT_SYNCED
+                        )
+                        return@forEachIndexed
                     }
-                    val overlapCount = persisted.count { it.isOverlapping }
-                    val summaryWithOverlap = if (overlapCount > 0) {
-                        "${validation.summary} · $overlapCount overlap${if (overlapCount == 1) "" else "s"} isolated"
-                    } else {
-                        validation.summary
+
+                    currentRecordingId = rec.id
+                    dao.updateStatus(rec.id, TranscriptionStatus.TRANSCRIBING)
+                    runCatching {
+                        setForeground(
+                            buildForegroundInfo("Diarizing & transcribing ${idx + 1}/${targets.size}: ${rec.title}")
+                        )
                     }
-                    dao.updateTranscriptionResult(
-                        id = rec.id,
-                        status = TranscriptionStatus.VERIFIED,
-                        summary = summaryWithOverlap,
-                        audioDeleted = freedBytes > 0L,
-                        audioBytesFreed = freedBytes,
-                        syncStatus = SyncStatus.PENDING_SYNC
+
+                    val timeline = cryptoStore.readTimelineIndex(rec.id)
+                    val (completedFully, produced, totalAudioSamples) = processEncryptedRecordingInWindows(
+                        recording = rec,
+                        timeline = timeline,
+                        cryptoStore = cryptoStore,
+                        diarizer = diarizer,
+                        settings = settings
                     )
-                } else {
-                    dao.updateTranscriptionResult(
-                        id = rec.id,
-                        status = TranscriptionStatus.NEEDS_REVIEW,
-                        summary = validation.summary,
-                        audioDeleted = false,
-                        audioBytesFreed = 0L,
-                        syncStatus = SyncStatus.NOT_SYNCED
-                    )
+
+                    // CRITICAL: Never save partial results or delete audio if stopped mid-file
+                    if (!completedFully || isStopped) {
+                        dao.updateStatus(rec.id, TranscriptionStatus.PENDING_CHARGE)
+                        currentRecordingId = null
+                        return@withLock Result.retry()
+                    }
+
+                    dao.deleteSegmentsForRecording(rec.id)
+                    if (produced.isNotEmpty()) {
+                        dao.insertSegments(produced)
+                    }
+
+                    val persisted = dao.getSegmentsOnce(rec.id)
+                    if (totalAudioSamples == 0L) {
+                        dao.updateTranscriptionResult(
+                            id = rec.id,
+                            status = TranscriptionStatus.VERIFIED,
+                            summary = "No speech audio captured",
+                            audioDeleted = false,
+                            audioBytesFreed = 0L,
+                            syncStatus = SyncStatus.NOT_SYNCED
+                        )
+                        currentRecordingId = null
+                        return@forEachIndexed
+                    }
+
+                    val effectiveSpeechMs = if (rec.speechDurationMs > 0L) {
+                        rec.speechDurationMs
+                    } else {
+                        (totalAudioSamples * 1000L) / 16_000L
+                    }
+                    val validation = TranscriptValidator.validate(persisted, effectiveSpeechMs)
+
+                    // Run 100% local on-device summarizer immediately so Overview, Decisions,
+                    // Action Items by party, and Deadlines are ready on-phone and for sync.
+                    if (settings.autoSummarizeAfterTranscript && persisted.isNotEmpty()) {
+                        runCatching {
+                            setForeground(buildForegroundInfo("Summarizing locally: ${rec.title}"))
+                        }
+                        runCatching {
+                            val summaryResult = LocalMeetingSummarizer.summarize(rec, persisted)
+                            dao.upsertSummary(summaryResult.summary)
+                            dao.deleteActionItemsForRecording(rec.id)
+                            if (summaryResult.actionItems.isNotEmpty()) {
+                                dao.insertActionItems(summaryResult.actionItems)
+                            }
+                        }
+                    }
+
+                    if (validation.isValid) {
+                        val freedBytes = if (settings.autoDeleteAudioAfterValidation) {
+                            cryptoStore.deleteRecording(rec.id)
+                        } else {
+                            0L
+                        }
+                        val overlapCount = persisted.count { it.isOverlapping }
+                        val summaryWithOverlap = if (overlapCount > 0) {
+                            "${validation.summary} · $overlapCount overlap${if (overlapCount == 1) "" else "s"} isolated"
+                        } else {
+                            validation.summary
+                        }
+                        dao.updateTranscriptionResult(
+                            id = rec.id,
+                            status = TranscriptionStatus.VERIFIED,
+                            summary = summaryWithOverlap,
+                            audioDeleted = freedBytes > 0L,
+                            audioBytesFreed = freedBytes,
+                            syncStatus = SyncStatus.PENDING_SYNC
+                        )
+                    } else {
+                        dao.updateTranscriptionResult(
+                            id = rec.id,
+                            status = TranscriptionStatus.NEEDS_REVIEW,
+                            summary = validation.summary,
+                            audioDeleted = false,
+                            audioBytesFreed = 0L,
+                            syncStatus = SyncStatus.NOT_SYNCED
+                        )
+                    }
+                    currentRecordingId = null
                 }
-                currentRecordingId = null
+
+                if (!targetId.isNullOrBlank()) break
             }
 
-            if (settings.cloudSyncEnabled && CloudSyncWorker.isValidWebhookUrl(settings.cloudSyncWebhookUrl)) {
-                CloudSyncWorker.schedule(applicationContext, settings)
+            val finalSettings = DriftSettingsStore(applicationContext).current
+            if (finalSettings.cloudSyncEnabled && CloudSyncWorker.isValidWebhookUrl(finalSettings.cloudSyncWebhookUrl)) {
+                CloudSyncWorker.schedule(applicationContext, finalSettings)
             }
 
             return@withLock Result.success()
@@ -343,12 +368,13 @@ class ChargingTranscriptionWorker(
                 .build()
 
         /**
-         * Automatically invokes transcription in the background whenever the phone meets
-         * the user's charging (and optional Wi-Fi) requirements.
+         * Enqueues background local transcription obeying the user's current power and Wi-Fi
+         * preferences (by default: runs immediately on battery and cellular/offline).
          */
-        fun scheduleWhenCharging(
+        fun scheduleQueue(
             context: Context,
-            settings: DriftSettings = DriftSettingsStore(context).current
+            settings: DriftSettings = DriftSettingsStore(context).current,
+            replaceExisting: Boolean = false
         ) {
             val request = OneTimeWorkRequestBuilder<ChargingTranscriptionWorker>()
                 .setConstraints(buildQueueConstraints(settings))
@@ -357,10 +383,16 @@ class ChargingTranscriptionWorker(
 
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 WORK_QUEUE,
-                ExistingWorkPolicy.KEEP,
+                if (replaceExisting) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
                 request
             )
         }
+
+        /** Backward-compatible alias for [scheduleQueue]. */
+        fun scheduleWhenCharging(
+            context: Context,
+            settings: DriftSettings = DriftSettingsStore(context).current
+        ) = scheduleQueue(context, settings, replaceExisting = false)
 
         /** Runs all pending transcriptions immediately. */
         fun runNow(context: Context) {

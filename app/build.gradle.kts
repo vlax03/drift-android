@@ -24,8 +24,8 @@ android {
         applicationId = "com.drift.recorder" // Lock permanently before v1.0.0 release
         minSdk = 29
         targetSdk = 35
-        versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 403
-        versionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.4.3"
+        versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 500
+        versionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.5.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -101,4 +101,5 @@ dependencies {
     ksp("androidx.room:room-compiler:$roomVersion")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }

@@ -557,4 +557,160 @@ class DriftSmokeTest {
             )
         )
     }
+
+    @Test
+    fun defaultSettingsAutoTranscribeOnBatteryAndCellular() {
+        val defaults = DriftSettings()
+        assertTrue(defaults.autoTranscribeAfterCapture)
+        assertTrue(defaults.autoSummarizeAfterTranscript)
+        assertFalse(defaults.transcribeOnlyWhenCharging)
+        assertFalse(defaults.transcribeOnlyOnWifi)
+
+        val constraints = ChargingTranscriptionWorker.buildQueueConstraints(defaults)
+        assertFalse(constraints.requiresCharging())
+        assertEquals(NetworkType.NOT_REQUIRED, constraints.requiredNetworkType)
+    }
+
+    @Test
+    fun localMeetingSummarizerExtractsOverviewDecisionsActionItemsByPartyAndDeadlines() {
+        // Anchor date: Thursday, Dec 24, 2026 12:00 UTC
+        val meetingMs = java.time.ZonedDateTime.of(
+            2026, 12, 24, 12, 0, 0, 0, java.time.ZoneOffset.UTC
+        ).toInstant().toEpochMilli()
+
+        val rec = RecordingEntity(
+            id = "rec-field-1",
+            title = "North Warehouse Site Walk",
+            createdAtMs = meetingMs,
+            durationMs = 180_000L,
+            speechDurationMs = 150_000L,
+            inputSource = "PHONE MIC",
+            tagLabel = "Client"
+        )
+        val segments = listOf(
+            SegmentEntity(
+                1, rec.id, 1_000L, meetingMs + 1_000L, "Alex",
+                "Thanks for meeting onsite today. We agreed to move forward with the north warehouse retrofit for 45 thousand dollars."
+            ),
+            SegmentEntity(
+                2, rec.id, 15_000L, meetingMs + 15_000L, "Alex",
+                "I'll send the revised quote by Friday. Can you schedule the safety inspection for next Monday?"
+            ),
+            SegmentEntity(
+                3, rec.id, 30_000L, meetingMs + 30_000L, "Jordan",
+                "Sure, I will email the permit drawings tomorrow by 3pm. Let's review the final contractor bids in 3 days."
+            )
+        )
+
+        val result = com.drift.recorder.ai.LocalMeetingSummarizer.summarize(
+            recording = rec,
+            segments = segments,
+            zoneId = java.time.ZoneOffset.UTC
+        )
+
+        assertEquals(listOf("Alex", "Jordan"), result.participants)
+        assertTrue(result.summary.overview.contains("Alex"))
+        assertTrue(result.summary.overview.contains("Jordan"))
+        assertTrue("Expected at least 1 decision", result.decisions.isNotEmpty())
+        assertTrue(result.decisions.any { it.contains("retrofit", ignoreCase = true) })
+
+        // Verify party attribution + resolved ISO deadlines
+        assertTrue("Expected >= 3 action items, got ${result.actionItems}", result.actionItems.size >= 3)
+
+        val quoteItem = result.actionItems.firstOrNull { it.task.contains("quote", ignoreCase = true) }
+        assertNotNull("Expected revised quote action item", quoteItem)
+        assertEquals("Alex", quoteItem!!.owner)
+        assertEquals("2026-12-25", quoteItem.deadlineIso)
+
+        val inspectItem = result.actionItems.firstOrNull { it.task.contains("inspection", ignoreCase = true) }
+        assertNotNull("Expected safety inspection delegation item", inspectItem)
+        assertEquals("Jordan", inspectItem!!.owner)
+        assertEquals("2026-12-28", inspectItem.deadlineIso)
+
+        val permitItem = result.actionItems.firstOrNull { it.task.contains("permit", ignoreCase = true) }
+        assertNotNull("Expected permit drawings action item", permitItem)
+        assertEquals("Jordan", permitItem!!.owner)
+        assertEquals("2026-12-25", permitItem.deadlineIso)
+        assertTrue(permitItem.deadline.contains("3PM", ignoreCase = true))
+    }
+
+    @Test
+    fun deadlineParserResolvesRelativeAndExplicitDates() {
+        val anchor = java.time.LocalDate.of(2026, 12, 24) // Thursday
+
+        val iso = com.drift.recorder.ai.LocalMeetingSummarizer.extractDeadline("Submit report by 2027-01-10", anchor)
+        assertEquals("2027-01-10", iso?.isoDate)
+
+        val monthDay = com.drift.recorder.ai.LocalMeetingSummarizer.extractDeadline("Send invoice by Jan 15th", anchor)
+        assertEquals("2027-01-15", monthDay?.isoDate)
+
+        val eow = com.drift.recorder.ai.LocalMeetingSummarizer.extractDeadline("Finish review by EOW", anchor)
+        assertEquals("2026-12-25", eow?.isoDate)
+
+        val inDays = com.drift.recorder.ai.LocalMeetingSummarizer.extractDeadline("Follow up in 5 days", anchor)
+        assertEquals("2026-12-29", inDays?.isoDate)
+    }
+
+    @Test
+    fun googleWorkspaceHubPayloadScriptAndLaptopBridgeExportStructuredData() {
+        val meetingMs = 1_798_113_600_000L
+        val rec = RecordingEntity(
+            id = "rec-sync-1",
+            title = "Client Kickoff",
+            createdAtMs = meetingMs,
+            durationMs = 60_000L,
+            speechDurationMs = 50_000L,
+            inputSource = "BT HEADSET",
+            tagLabel = "Field"
+        )
+        val segs = listOf(
+            SegmentEntity(1, rec.id, 0L, meetingMs, "Alex", "I'll send the proposal tomorrow.")
+        )
+        val sumResult = com.drift.recorder.ai.LocalMeetingSummarizer.summarize(rec, segs, java.time.ZoneOffset.UTC)
+
+        val payload = CloudSyncWorker.buildSyncPayload(
+            recording = rec,
+            segments = segs,
+            secret = "top-secret",
+            summary = sumResult.summary,
+            actionItems = sumResult.actionItems
+        )
+        assertEquals("Client Kickoff", payload.getString("title"))
+        assertTrue(payload.getString("summaryOverview").isNotBlank())
+        assertEquals(1, payload.getJSONArray("actionItems").length())
+        assertEquals("Alex", payload.getJSONArray("actionItems").getJSONObject(0).getString("owner"))
+
+        val script = com.drift.recorder.sync.GoogleWorkspaceSetup.buildAppsScript("my\"secret")
+        assertTrue(script.contains("""const SHARED_SECRET = "my\"secret";"""))
+        assertTrue(script.contains("Action_Items"))
+        assertTrue(script.contains("Drift_Master_Brief.md"))
+        assertTrue(script.contains("""data.action === "ping""""))
+
+        val bridgeJson = com.drift.recorder.sync.LaptopBridgeServer.buildExportJson(
+            recordings = listOf(rec),
+            summariesById = mapOf(rec.id to sumResult.summary),
+            actionsByRec = mapOf(rec.id to sumResult.actionItems),
+            segmentsByRec = mapOf(rec.id to segs)
+        )
+        assertTrue(bridgeJson.contains("Client Kickoff"))
+        assertTrue(bridgeJson.contains("actionItems"))
+        assertTrue(com.drift.recorder.sync.LaptopBridgeServer.constantTimeEquals("123456", "123456"))
+        assertFalse(com.drift.recorder.sync.LaptopBridgeServer.constantTimeEquals("123456", "123457"))
+
+        val (path, query) = com.drift.recorder.sync.LaptopBridgeServer.parsePathAndQuery("/api/data.json?pin=654321")
+        assertEquals("/api/data.json", path)
+        assertEquals("654321", query["pin"])
+
+        val md = TranscriptExporter.formatSummaryMarkdown(rec, sumResult.summary, sumResult.actionItems)
+        assertTrue(md.contains("## Action Items & Deadlines"))
+        assertTrue(md.contains("| Alex |"))
+
+        val batchCsv = TranscriptExporter.formatMeetingsSummaryCsv(
+            recordings = listOf(rec),
+            summariesById = mapOf(rec.id to sumResult.summary),
+            actionsByRecordingId = mapOf(rec.id to sumResult.actionItems)
+        )
+        assertTrue(batchCsv.startsWith("Date,Time,Title,Tag,Participants,Summary,Decisions,Action Items"))
+        assertTrue(batchCsv.contains("\"Client Kickoff\""))
+    }
 }
