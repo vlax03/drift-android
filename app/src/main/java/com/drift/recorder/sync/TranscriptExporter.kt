@@ -497,13 +497,56 @@ object TranscriptExporter {
         }
     }
 
-    fun shareCsvFile(context: Context, recording: RecordingEntity, segments: List<SegmentEntity>) {
+    fun formatRichMeetingCsv(
+        recording: RecordingEntity,
+        segments: List<SegmentEntity>,
+        summary: MeetingSummaryEntity? = null,
+        actionItems: List<ActionItemEntity> = emptyList()
+    ): String {
+        val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+        val sb = StringBuilder()
+        sb.appendLine("Date,Time,Recording,Tag,Input,Speaker,Transcript,Summary,Action Items")
+        val overview = summary?.overview.orEmpty()
+        val actionsStr = actionItems.joinToString(" | ") { a ->
+            val due = if (a.deadline.isNotBlank()) " [${a.deadline}]" else ""
+            val box = if (a.completed) "[x] " else "[ ] "
+            "$box${a.owner}: ${a.task}$due"
+        }
+        segments.forEachIndexed { idx, seg ->
+            val wallMs = if (seg.wallClockMs > 0L) seg.wallClockMs else (recording.createdAtMs + seg.timestampMs)
+            val d = Date(wallMs)
+            sb.append(csvEscape(dateFmt.format(d))).append(',')
+            sb.append(csvEscape(timeFmt.format(d))).append(',')
+            sb.append(csvEscape(recording.title)).append(',')
+            sb.append(csvEscape(recording.tagLabel ?: "")).append(',')
+            sb.append(csvEscape(recording.inputSource)).append(',')
+            sb.append(csvEscape(seg.speakerLabel)).append(',')
+            sb.append(csvEscape(seg.originalText)).append(',')
+            sb.append(csvEscape(if (idx == 0) overview else "")).append(',')
+            sb.appendLine(csvEscape(if (idx == 0) actionsStr else ""))
+        }
+        return sb.toString()
+    }
+
+    fun shareCsvFile(
+        context: Context,
+        recording: RecordingEntity,
+        segments: List<SegmentEntity>,
+        summary: MeetingSummaryEntity? = null,
+        actionItems: List<ActionItemEntity> = emptyList()
+    ) {
+        val csv = if (summary != null || actionItems.isNotEmpty()) {
+            formatRichMeetingCsv(recording, segments, summary, actionItems)
+        } else {
+            formatAsCsv(recording, segments)
+        }
         shareCsvContent(
             context = context,
             fileBaseName = recording.title,
-            subject = "${recording.title} (Ledger CSV)",
-            csvContent = formatAsCsv(recording, segments),
-            chooserTitle = "Export CSV for Google Sheets"
+            subject = "${recording.title} (CSV)",
+            csvContent = csv,
+            chooserTitle = "Share CSV"
         )
     }
 

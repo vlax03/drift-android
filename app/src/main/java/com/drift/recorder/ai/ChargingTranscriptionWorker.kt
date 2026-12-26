@@ -65,7 +65,7 @@ class ChargingTranscriptionWorker(
 
         try {
             while (!isStopped) {
-                val settings = DriftSettingsStore(applicationContext).current
+                val settings = DriftSettingsStore.get(applicationContext).current
                 val targets: List<RecordingEntity> = if (!targetId.isNullOrBlank()) {
                     if (targetId in processedIds) emptyList()
                     else listOfNotNull(dao.getRecordingById(targetId))
@@ -202,7 +202,15 @@ class ChargingTranscriptionWorker(
                 if (!targetId.isNullOrBlank()) break
             }
 
-            val finalSettings = DriftSettingsStore(applicationContext).current
+            val finalSettings = DriftSettingsStore.get(applicationContext).current
+            if (finalSettings.autoExportFolderUri.isNotBlank()) {
+                runCatching {
+                    com.drift.recorder.sync.GoogleDriveExporter.syncToAutoExportFolder(
+                        applicationContext,
+                        finalSettings.autoExportFolderUri
+                    )
+                }
+            }
             if (finalSettings.cloudSyncEnabled && CloudSyncWorker.isValidWebhookUrl(finalSettings.cloudSyncWebhookUrl)) {
                 CloudSyncWorker.schedule(applicationContext, finalSettings)
             }
@@ -373,7 +381,7 @@ class ChargingTranscriptionWorker(
          */
         fun scheduleQueue(
             context: Context,
-            settings: DriftSettings = DriftSettingsStore(context).current,
+            settings: DriftSettings = DriftSettingsStore.get(context).current,
             replaceExisting: Boolean = false
         ) {
             val request = OneTimeWorkRequestBuilder<ChargingTranscriptionWorker>()
@@ -391,7 +399,7 @@ class ChargingTranscriptionWorker(
         /** Backward-compatible alias for [scheduleQueue]. */
         fun scheduleWhenCharging(
             context: Context,
-            settings: DriftSettings = DriftSettingsStore(context).current
+            settings: DriftSettings = DriftSettingsStore.get(context).current
         ) = scheduleQueue(context, settings, replaceExisting = false)
 
         /** Runs all pending transcriptions immediately. */

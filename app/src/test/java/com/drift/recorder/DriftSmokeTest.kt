@@ -758,4 +758,57 @@ class DriftSmokeTest {
         assertTrue(batchTxt.contains("MASTER ACTION ITEMS & DEADLINES"))
         assertTrue(batchTxt.contains("MEETING 1 OF 1"))
     }
+
+    @Test
+    fun trimSilenceDefaultsOffAndRichMeetingCsvIncludesSummaryAndActionItems() {
+        val defaults = DriftSettings()
+        assertFalse("Silence trimming must be OFF by default", defaults.trimSilenceDuringCapture)
+        assertEquals("", defaults.autoExportFolderUri)
+
+        // Verify SilenceTrimmer(trimEnabled = false) preserves 100% of frames even on pure silence
+        val frameBytes = ByteArray(1024)
+        val untrimmed = SilenceTrimmer(trimEnabled = false)
+        var bytesWritten = 0L
+        for (i in 0 until 100) {
+            untrimmed.processFrame(
+                frameBytes = frameBytes,
+                frameByteLen = frameBytes.size,
+                rms = 0.0001f,
+                vadSpeech = false,
+                wallNowMs = i * 32L,
+                onTimelineEntry = { _, _ -> },
+                onWriteBytes = { _, len -> bytesWritten += len }
+            )
+        }
+        assertEquals(100L * 1024L, bytesWritten)
+        assertEquals(0, untrimmed.reductionPercent)
+        assertEquals(0L, untrimmed.trimmedDurationMs)
+
+        // Verify rich CSV share format includes Summary & Action Items columns
+        val meetingMs = java.time.ZonedDateTime.of(
+            2026, 12, 24, 15, 30, 0, 0, java.time.ZoneOffset.UTC
+        ).toInstant().toEpochMilli()
+        val rec = RecordingEntity(
+            id = "rec-csv-1",
+            title = "Field Check-In",
+            createdAtMs = meetingMs,
+            durationMs = 60_000L,
+            speechDurationMs = 60_000L,
+            inputSource = "PHONE MIC",
+            tagLabel = "Client"
+        )
+        val segs = listOf(
+            SegmentEntity(1, rec.id, 0L, meetingMs, "Alex", "I'll send the updated contract tomorrow."),
+            SegmentEntity(2, rec.id, 5_000L, meetingMs + 5_000L, "Jordan", "Sounds good, thanks.")
+        )
+        val sumResult = com.drift.recorder.ai.LocalMeetingSummarizer.summarize(rec, segs, java.time.ZoneOffset.UTC)
+        val richCsv = TranscriptExporter.formatRichMeetingCsv(rec, segs, sumResult.summary, sumResult.actionItems)
+        val lines = richCsv.trim().lines()
+        assertEquals("Date,Time,Recording,Tag,Input,Speaker,Transcript,Summary,Action Items", lines.first())
+        assertEquals(3, lines.size) // header + 2 segments
+        assertTrue(lines[1].contains("\"Alex\""))
+        assertTrue(lines[1].contains("contract"))
+        assertTrue(lines[1].contains("[ ] Alex:"))
+        assertTrue(lines[2].endsWith("\"\",\"\""))
+    }
 }

@@ -51,7 +51,7 @@ class CloudSyncWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result = syncMutex.withLock {
-        val settings = DriftSettingsStore(applicationContext).current
+        val settings = DriftSettingsStore.get(applicationContext).current
         if (!settings.cloudSyncEnabled || !isValidWebhookUrl(settings.cloudSyncWebhookUrl)) {
             return@withLock Result.success()
         }
@@ -279,7 +279,7 @@ class CloudSyncWorker(
          * Enqueues or updates the background Google Workspace / Sheets sync worker
          * using the user's current charging + Wi-Fi/cellular settings.
          */
-        fun schedule(context: Context, settings: DriftSettings = DriftSettingsStore(context).current) {
+        fun schedule(context: Context, settings: DriftSettings = DriftSettingsStore.get(context).current) {
             val wm = WorkManager.getInstance(context.applicationContext)
             if (!settings.cloudSyncEnabled || !isValidWebhookUrl(settings.cloudSyncWebhookUrl)) {
                 wm.cancelUniqueWork(WORK_SYNC)
@@ -302,7 +302,7 @@ class CloudSyncWorker(
          * Triggers an immediate sync obeying only the user's Wi-Fi vs Cellular toggle
          * (ignores charging requirement since the user explicitly tapped "Sync Now").
          */
-        fun syncNow(context: Context, settings: DriftSettings = DriftSettingsStore(context).current) {
+        fun syncNow(context: Context, settings: DriftSettings = DriftSettingsStore.get(context).current) {
             if (!settings.cloudSyncEnabled || !isValidWebhookUrl(settings.cloudSyncWebhookUrl)) return
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(

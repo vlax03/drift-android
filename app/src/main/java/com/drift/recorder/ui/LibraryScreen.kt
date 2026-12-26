@@ -133,10 +133,9 @@ fun LibraryScreen(
     onToggleActionItem: (recordingId: String, itemId: Long, completed: Boolean) -> Unit,
     onRenameSpeaker: (recordingId: String, oldLabel: String, newLabel: String) -> Unit,
     onUpdateTitleAndTag: (recordingId: String, title: String, tagLabel: String?, tagColorHex: String?) -> Unit,
-    onShareText: (RecordingEntity, List<SegmentEntity>, MeetingSummaryEntity?, List<ActionItemEntity>) -> Unit,
+    onShareCsv: (RecordingEntity, List<SegmentEntity>, MeetingSummaryEntity?, List<ActionItemEntity>) -> Unit,
     onShareAiPromptPack: (RecordingEntity, List<SegmentEntity>, MeetingSummaryEntity?, List<ActionItemEntity>) -> Unit,
     onEmailMeeting: (RecordingEntity, List<SegmentEntity>, MeetingSummaryEntity?, List<ActionItemEntity>) -> Unit,
-    onExportCsv: (RecordingEntity, List<SegmentEntity>) -> Unit,
     onExportFilteredBatchCsv: (List<RecordingEntity>) -> Unit,
     onEmailFilteredBatch: (List<RecordingEntity>) -> Unit
 ) {
@@ -892,7 +891,7 @@ fun LibraryScreen(
                                     Spacer(Modifier.height(10.dp))
                                 }
 
-                                // Dedicated full-width mobile-friendly action toolbar (44dp targets, 22dp icons)
+                                // Dedicated full-width mobile-friendly action toolbar (5 spacious 48dp targets)
                                 val isBusyTranscribing = item.transcriptionStatus == TranscriptionStatus.TRANSCRIBING
                                 if (expandedSegments.isNotEmpty()) {
                                     Row(
@@ -931,17 +930,11 @@ fun LibraryScreen(
                                         )
                                         MobileActionIconButton(
                                             icon = Icons.Default.Share,
-                                            contentDescription = "Share summary & transcript",
+                                            contentDescription = "Share CSV",
                                             tint = DriftColors.InkBlack,
                                             onClick = {
-                                                onShareText(item, expandedSegments, expandedSummary, expandedActionItems)
+                                                onShareCsv(item, expandedSegments, expandedSummary, expandedActionItems)
                                             }
-                                        )
-                                        MobileActionIconButton(
-                                            icon = Icons.Default.TableChart,
-                                            contentDescription = "Export CSV",
-                                            tint = DriftColors.InkBlack,
-                                            onClick = { onExportCsv(item, expandedSegments) }
                                         )
                                         MobileActionIconButton(
                                             icon = Icons.Default.DeleteOutline,
@@ -1402,7 +1395,7 @@ private fun MobileActionIconButton(
             color = if (highlighted) DriftColors.AcousticBlue.copy(alpha = 0.5f) else DriftColors.Hairline
         ),
         modifier = Modifier
-            .size(44.dp)
+            .size(48.dp)
             .clickable(onClick = onClick)
     ) {
         Box(contentAlignment = Alignment.Center) {
@@ -1410,7 +1403,7 @@ private fun MobileActionIconButton(
                 imageVector = icon,
                 contentDescription = contentDescription,
                 tint = tint,
-                modifier = Modifier.size(22.dp)
+                modifier = Modifier.size(23.dp)
             )
         }
     }

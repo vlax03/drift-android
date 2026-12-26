@@ -16,7 +16,8 @@ data class DriftSettings(
     val autoSummarizeAfterTranscript: Boolean = true,
     /** Default OFF: keep original audio files until the user manually deletes them in Library. */
     val autoDeleteAudioAfterValidation: Boolean = false,
-    val trimSilenceDuringCapture: Boolean = true,
+    /** Default OFF: record full unmodified audio unless the user explicitly enables silence trimming. */
+    val trimSilenceDuringCapture: Boolean = false,
     val audioCuesEnabled: Boolean = true,
     val speakerIdEnabled: Boolean = true,
     val isolateOverlappingSpeech: Boolean = true,
@@ -24,6 +25,9 @@ data class DriftSettings(
     val expectedSpeakers: Int = -1,
     /** Optional heavier FP16 model (~1.25 GB disk, ~1.6 GB RAM) for maximum English accuracy. */
     val useHeavyAsrModel: Boolean = false,
+    /** Optional SAF folder URI (e.g. Drive-synced or local folder) for automatic CSV + .txt export. */
+    val autoExportFolderUri: String = "",
+    val autoExportFolderLabel: String = "",
     val cloudSyncEnabled: Boolean = false,
     val cloudSyncWebhookUrl: String = "",
     val cloudSyncSecret: String = "",
@@ -31,7 +35,12 @@ data class DriftSettings(
     val syncWifiOnly: Boolean = true
 )
 
-class DriftSettingsStore(context: Context) {
+/**
+ * Process-wide reactive settings store backed by SharedPreferences.
+ * Always use [get] so MainActivity, CaptureService, and WorkManager workers share one live
+ * StateFlow and never see stale cached values when the user flips a toggle in Settings.
+ */
+class DriftSettingsStore private constructor(context: Context) {
 
     private val prefs = context.applicationContext.getSharedPreferences(
         "drift_settings",
@@ -39,7 +48,7 @@ class DriftSettingsStore(context: Context) {
     )
 
     init {
-        // One-time migration for installs upgrading from v0.4.x where charging-only was forced ON by default
+        // One-time migration for installs upgrading from v0.4.x where charging-only was forced ON
         if (!prefs.getBoolean(KEY_V5_AUTO_TRANSCRIBE_MIGRATED, false)) {
             prefs.edit()
                 .putBoolean(KEY_AUTO_TRANSCRIBE, true)
@@ -48,6 +57,13 @@ class DriftSettingsStore(context: Context) {
                 .putBoolean(KEY_AUTO_SUMMARIZE, true)
                 .putBoolean(KEY_SYNC_REQUIRE_CHARGING, false)
                 .putBoolean(KEY_V5_AUTO_TRANSCRIBE_MIGRATED, true)
+                .apply()
+        }
+        // One-time migration for installs upgrading from <= v0.5.2 where silence trimming defaulted ON
+        if (!prefs.getBoolean(KEY_V53_TRIM_OFF_DEFAULT_MIGRATED, false)) {
+            prefs.edit()
+                .putBoolean(KEY_TRIM_SILENCE, false)
+                .putBoolean(KEY_V53_TRIM_OFF_DEFAULT_MIGRATED, true)
                 .apply()
         }
     }
@@ -63,12 +79,14 @@ class DriftSettingsStore(context: Context) {
         transcribeOnlyOnWifi = prefs.getBoolean(KEY_TRANSCRIBE_WIFI_ONLY, false),
         autoSummarizeAfterTranscript = prefs.getBoolean(KEY_AUTO_SUMMARIZE, true),
         autoDeleteAudioAfterValidation = prefs.getBoolean(KEY_AUTO_DELETE, false),
-        trimSilenceDuringCapture = prefs.getBoolean(KEY_TRIM_SILENCE, true),
+        trimSilenceDuringCapture = prefs.getBoolean(KEY_TRIM_SILENCE, false),
         audioCuesEnabled = prefs.getBoolean(KEY_AUDIO_CUES, true),
         speakerIdEnabled = prefs.getBoolean(KEY_SPEAKER_ID, true),
         isolateOverlappingSpeech = prefs.getBoolean(KEY_ISOLATE_OVERLAP, true),
         expectedSpeakers = prefs.getInt(KEY_EXPECTED_SPEAKERS, -1),
         useHeavyAsrModel = prefs.getBoolean(KEY_USE_HEAVY_ASR, false),
+        autoExportFolderUri = prefs.getString(KEY_AUTO_EXPORT_URI, "") ?: "",
+        autoExportFolderLabel = prefs.getString(KEY_AUTO_EXPORT_LABEL, "") ?: "",
         cloudSyncEnabled = prefs.getBoolean(KEY_CLOUD_SYNC_ENABLED, false),
         cloudSyncWebhookUrl = prefs.getString(KEY_CLOUD_WEBHOOK_URL, "") ?: "",
         cloudSyncSecret = prefs.getString(KEY_CLOUD_SECRET, "") ?: "",
@@ -77,30 +95,43 @@ class DriftSettingsStore(context: Context) {
     )
 
     fun update(transform: (DriftSettings) -> DriftSettings) {
-        val next = transform(_settings.value)
-        prefs.edit()
-            .putBoolean(KEY_AUTO_TRANSCRIBE, next.autoTranscribeAfterCapture)
-            .putBoolean(KEY_CHARGING_ONLY, next.transcribeOnlyWhenCharging)
-            .putBoolean(KEY_TRANSCRIBE_WIFI_ONLY, next.transcribeOnlyOnWifi)
-            .putBoolean(KEY_AUTO_SUMMARIZE, next.autoSummarizeAfterTranscript)
-            .putBoolean(KEY_AUTO_DELETE, next.autoDeleteAudioAfterValidation)
-            .putBoolean(KEY_TRIM_SILENCE, next.trimSilenceDuringCapture)
-            .putBoolean(KEY_AUDIO_CUES, next.audioCuesEnabled)
-            .putBoolean(KEY_SPEAKER_ID, next.speakerIdEnabled)
-            .putBoolean(KEY_ISOLATE_OVERLAP, next.isolateOverlappingSpeech)
-            .putInt(KEY_EXPECTED_SPEAKERS, next.expectedSpeakers)
-            .putBoolean(KEY_USE_HEAVY_ASR, next.useHeavyAsrModel)
-            .putBoolean(KEY_CLOUD_SYNC_ENABLED, next.cloudSyncEnabled)
-            .putString(KEY_CLOUD_WEBHOOK_URL, next.cloudSyncWebhookUrl.trim())
-            .putString(KEY_CLOUD_SECRET, next.cloudSyncSecret.trim())
-            .putBoolean(KEY_SYNC_REQUIRE_CHARGING, next.syncRequireCharging)
-            .putBoolean(KEY_SYNC_WIFI_ONLY, next.syncWifiOnly)
-            .apply()
-        _settings.value = next
+        synchronized(this) {
+            val next = transform(_settings.value)
+            prefs.edit()
+                .putBoolean(KEY_AUTO_TRANSCRIBE, next.autoTranscribeAfterCapture)
+                .putBoolean(KEY_CHARGING_ONLY, next.transcribeOnlyWhenCharging)
+                .putBoolean(KEY_TRANSCRIBE_WIFI_ONLY, next.transcribeOnlyOnWifi)
+                .putBoolean(KEY_AUTO_SUMMARIZE, next.autoSummarizeAfterTranscript)
+                .putBoolean(KEY_AUTO_DELETE, next.autoDeleteAudioAfterValidation)
+                .putBoolean(KEY_TRIM_SILENCE, next.trimSilenceDuringCapture)
+                .putBoolean(KEY_AUDIO_CUES, next.audioCuesEnabled)
+                .putBoolean(KEY_SPEAKER_ID, next.speakerIdEnabled)
+                .putBoolean(KEY_ISOLATE_OVERLAP, next.isolateOverlappingSpeech)
+                .putInt(KEY_EXPECTED_SPEAKERS, next.expectedSpeakers)
+                .putBoolean(KEY_USE_HEAVY_ASR, next.useHeavyAsrModel)
+                .putString(KEY_AUTO_EXPORT_URI, next.autoExportFolderUri.trim())
+                .putString(KEY_AUTO_EXPORT_LABEL, next.autoExportFolderLabel.trim())
+                .putBoolean(KEY_CLOUD_SYNC_ENABLED, next.cloudSyncEnabled)
+                .putString(KEY_CLOUD_WEBHOOK_URL, next.cloudSyncWebhookUrl.trim())
+                .putString(KEY_CLOUD_SECRET, next.cloudSyncSecret.trim())
+                .putBoolean(KEY_SYNC_REQUIRE_CHARGING, next.syncRequireCharging)
+                .putBoolean(KEY_SYNC_WIFI_ONLY, next.syncWifiOnly)
+                .apply()
+            _settings.value = next
+        }
     }
 
     companion object {
+        @Volatile
+        private var instance: DriftSettingsStore? = null
+
+        fun get(context: Context): DriftSettingsStore =
+            instance ?: synchronized(this) {
+                instance ?: DriftSettingsStore(context.applicationContext).also { instance = it }
+            }
+
         private const val KEY_V5_AUTO_TRANSCRIBE_MIGRATED = "v5_auto_transcribe_defaults_migrated"
+        private const val KEY_V53_TRIM_OFF_DEFAULT_MIGRATED = "v53_trim_off_default_migrated"
         private const val KEY_AUTO_TRANSCRIBE = "auto_transcribe_after_capture"
         private const val KEY_CHARGING_ONLY = "transcribe_only_when_charging"
         private const val KEY_TRANSCRIBE_WIFI_ONLY = "transcribe_only_on_wifi"
@@ -112,6 +143,8 @@ class DriftSettingsStore(context: Context) {
         private const val KEY_ISOLATE_OVERLAP = "isolate_overlapping_speech"
         private const val KEY_EXPECTED_SPEAKERS = "expected_speakers"
         private const val KEY_USE_HEAVY_ASR = "use_heavy_asr_model"
+        private const val KEY_AUTO_EXPORT_URI = "auto_export_folder_uri"
+        private const val KEY_AUTO_EXPORT_LABEL = "auto_export_folder_label"
         private const val KEY_CLOUD_SYNC_ENABLED = "cloud_sync_enabled"
         private const val KEY_CLOUD_WEBHOOK_URL = "cloud_sync_webhook_url"
         private const val KEY_CLOUD_SECRET = "cloud_sync_secret"
