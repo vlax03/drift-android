@@ -65,6 +65,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -133,7 +134,6 @@ fun LibraryScreen(
     onRenameSpeaker: (recordingId: String, oldLabel: String, newLabel: String) -> Unit,
     onUpdateTitleAndTag: (recordingId: String, title: String, tagLabel: String?, tagColorHex: String?) -> Unit,
     onShareText: (RecordingEntity, List<SegmentEntity>, MeetingSummaryEntity?, List<ActionItemEntity>) -> Unit,
-    onShareSummaryMarkdown: (RecordingEntity, MeetingSummaryEntity?, List<ActionItemEntity>) -> Unit,
     onShareAiPromptPack: (RecordingEntity, List<SegmentEntity>, MeetingSummaryEntity?, List<ActionItemEntity>) -> Unit,
     onEmailMeeting: (RecordingEntity, List<SegmentEntity>, MeetingSummaryEntity?, List<ActionItemEntity>) -> Unit,
     onExportCsv: (RecordingEntity, List<SegmentEntity>) -> Unit,
@@ -892,125 +892,116 @@ fun LibraryScreen(
                                     Spacer(Modifier.height(10.dp))
                                 }
 
-                                // Compact action row: Transcribe + Edit / AI Prompt / Share / CSV / Delete
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    if (!item.audioDeleted) {
-                                        val busy = item.transcriptionStatus == TranscriptionStatus.TRANSCRIBING
-                                        Button(
-                                            onClick = { onTranscribeRecording(item) },
-                                            enabled = !busy,
-                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                                            colors = ButtonDefaults.buttonColors(
-                                                containerColor = DriftColors.InkBlack,
-                                                contentColor = DriftColors.CanvasWhite
-                                            ),
-                                            shape = RoundedCornerShape(20.dp),
-                                            modifier = Modifier.height(34.dp)
-                                        ) {
-                                            Text(
-                                                text = when {
-                                                    busy -> "TRANSCRIBING..."
-                                                    expandedSegments.isNotEmpty() -> "RE-TRANSCRIBE"
-                                                    else -> "TRANSCRIBE"
-                                                },
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                letterSpacing = 0.7.sp
-                                            )
-                                        }
-                                    }
-
-                                    Spacer(Modifier.weight(1f))
-
-                                    IconButton(
-                                        onClick = {
-                                            editTitleInput = item.title
-                                            editTagInput = item.tagLabel.orEmpty()
-                                            editTagColorHex = item.tagColorHex ?: TagPalette.first().hex
-                                            editTarget = item
-                                        },
-                                        modifier = Modifier.size(32.dp)
+                                // Dedicated full-width mobile-friendly action toolbar (44dp targets, 22dp icons)
+                                val isBusyTranscribing = item.transcriptionStatus == TranscriptionStatus.TRANSCRIBING
+                                if (expandedSegments.isNotEmpty()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Icon(
-                                            Icons.Default.Edit,
+                                        MobileActionIconButton(
+                                            icon = Icons.Default.Edit,
                                             contentDescription = "Edit title and tag",
                                             tint = DriftColors.InkBlack,
-                                            modifier = Modifier.size(18.dp)
+                                            onClick = {
+                                                editTitleInput = item.title
+                                                editTagInput = item.tagLabel.orEmpty()
+                                                editTagColorHex = item.tagColorHex ?: TagPalette.first().hex
+                                                editTarget = item
+                                            }
                                         )
-                                    }
-
-                                    if (expandedSegments.isNotEmpty()) {
-                                        IconButton(
+                                        MobileActionIconButton(
+                                            icon = Icons.Default.Email,
+                                            contentDescription = "Email meeting (.txt)",
+                                            tint = DriftColors.BlueInk,
+                                            highlighted = true,
                                             onClick = {
                                                 onEmailMeeting(item, expandedSegments, expandedSummary, expandedActionItems)
-                                            },
-                                            modifier = Modifier.size(32.dp)
-                                        ) {
-                                            Icon(
-                                                Icons.Default.Email,
-                                                contentDescription = "Email meeting (.txt)",
-                                                tint = DriftColors.BlueInk,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                        IconButton(
+                                            }
+                                        )
+                                        MobileActionIconButton(
+                                            icon = Icons.Default.AutoAwesome,
+                                            contentDescription = "Send prompt pack to Claude / ChatGPT / Gemini",
+                                            tint = DriftColors.BlueInk,
+                                            highlighted = true,
                                             onClick = {
                                                 onShareAiPromptPack(item, expandedSegments, expandedSummary, expandedActionItems)
-                                            },
-                                            modifier = Modifier.size(32.dp)
-                                        ) {
-                                            Icon(
-                                                Icons.Default.AutoAwesome,
-                                                contentDescription = "Send prompt pack to Claude / ChatGPT / Gemini",
-                                                tint = DriftColors.BlueInk,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                        IconButton(
+                                            }
+                                        )
+                                        MobileActionIconButton(
+                                            icon = Icons.Default.Share,
+                                            contentDescription = "Share summary & transcript",
+                                            tint = DriftColors.InkBlack,
                                             onClick = {
                                                 onShareText(item, expandedSegments, expandedSummary, expandedActionItems)
-                                            },
-                                            modifier = Modifier.size(32.dp)
-                                        ) {
-                                            Icon(
-                                                Icons.Default.Share,
-                                                contentDescription = "Share summary & transcript",
-                                                tint = DriftColors.InkBlack,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                        IconButton(
-                                            onClick = { onExportCsv(item, expandedSegments) },
-                                            modifier = Modifier.size(32.dp)
-                                        ) {
-                                            Icon(
-                                                Icons.Default.TableChart,
-                                                contentDescription = "Export CSV",
-                                                tint = DriftColors.InkBlack,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
-
-                                    IconButton(
-                                        onClick = { confirmFullDelete = item },
-                                        modifier = Modifier.size(32.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Default.DeleteOutline,
+                                            }
+                                        )
+                                        MobileActionIconButton(
+                                            icon = Icons.Default.TableChart,
+                                            contentDescription = "Export CSV",
+                                            tint = DriftColors.InkBlack,
+                                            onClick = { onExportCsv(item, expandedSegments) }
+                                        )
+                                        MobileActionIconButton(
+                                            icon = Icons.Default.DeleteOutline,
                                             contentDescription = "Delete recording",
-                                            tint = DriftColors.InkBlack.copy(alpha = 0.5f),
-                                            modifier = Modifier.size(18.dp)
+                                            tint = DriftColors.InkBlack.copy(alpha = 0.55f),
+                                            onClick = { confirmFullDelete = item }
+                                        )
+                                    }
+                                } else {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (!item.audioDeleted) {
+                                            Button(
+                                                onClick = { onTranscribeRecording(item) },
+                                                enabled = !isBusyTranscribing,
+                                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = DriftColors.InkBlack,
+                                                    contentColor = DriftColors.CanvasWhite
+                                                ),
+                                                shape = RoundedCornerShape(22.dp),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .height(42.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (isBusyTranscribing) "TRANSCRIBING..." else "TRANSCRIBE",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    letterSpacing = 0.8.sp
+                                                )
+                                            }
+                                        } else {
+                                            Spacer(Modifier.weight(1f))
+                                        }
+                                        MobileActionIconButton(
+                                            icon = Icons.Default.Edit,
+                                            contentDescription = "Edit title and tag",
+                                            tint = DriftColors.InkBlack,
+                                            onClick = {
+                                                editTitleInput = item.title
+                                                editTagInput = item.tagLabel.orEmpty()
+                                                editTagColorHex = item.tagColorHex ?: TagPalette.first().hex
+                                                editTarget = item
+                                            }
+                                        )
+                                        MobileActionIconButton(
+                                            icon = Icons.Default.DeleteOutline,
+                                            contentDescription = "Delete recording",
+                                            tint = DriftColors.InkBlack.copy(alpha = 0.55f),
+                                            onClick = { confirmFullDelete = item }
                                         )
                                     }
                                 }
 
                                 // Summary & Transcript inline
-                                Spacer(Modifier.height(10.dp))
+                                Spacer(Modifier.height(12.dp))
                                 if (expandedSegments.isEmpty()) {
                                     Text(
                                         text = when (item.transcriptionStatus) {
@@ -1023,7 +1014,7 @@ fun LibraryScreen(
                                         modifier = Modifier.padding(vertical = 6.dp)
                                     )
                                 } else {
-                                    // Segmented SUMMARY | TRANSCRIPT toggle
+                                    // Segmented SUMMARY | TRANSCRIPT toggle + contextual Refresh / Re-Transcribe
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -1036,7 +1027,7 @@ fun LibraryScreen(
                                             shape = CircleShape
                                         ) {
                                             Row(
-                                                modifier = Modifier.padding(2.dp),
+                                                modifier = Modifier.padding(3.dp),
                                                 horizontalArrangement = Arrangement.spacedBy(2.dp)
                                             ) {
                                                 val openActions = expandedActionItems.count { !it.completed }
@@ -1051,24 +1042,45 @@ fun LibraryScreen(
                                                         Text(
                                                             text = lbl,
                                                             color = if (sel) DriftColors.CanvasWhite else DriftColors.BlueInk,
-                                                            fontSize = 10.sp,
+                                                            fontSize = 11.sp,
                                                             fontWeight = FontWeight.Bold,
                                                             letterSpacing = 0.6.sp,
-                                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                                            modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp)
                                                         )
                                                     }
                                                 }
                                             }
                                         }
 
-                                        Text(
-                                            text = if (expandedSummary != null) "REFRESH" else "SUMMARIZE",
-                                            color = DriftColors.BlueInk,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            letterSpacing = 0.7.sp,
-                                            modifier = Modifier.clickable { onSummarizeRecording(item) }
-                                        )
+                                        if (showSummaryPane) {
+                                            Text(
+                                                text = if (expandedSummary != null) "REFRESH" else "SUMMARIZE",
+                                                color = DriftColors.BlueInk,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                letterSpacing = 0.7.sp,
+                                                modifier = Modifier
+                                                    .clickable { onSummarizeRecording(item) }
+                                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                            )
+                                        } else if (!item.audioDeleted) {
+                                            Text(
+                                                text = if (isBusyTranscribing) "WORKING..." else "RE-TRANSCRIBE",
+                                                color = if (isBusyTranscribing) {
+                                                    DriftColors.InkBlack.copy(alpha = 0.4f)
+                                                } else {
+                                                    DriftColors.BlueInk
+                                                },
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                letterSpacing = 0.6.sp,
+                                                modifier = Modifier
+                                                    .clickable(enabled = !isBusyTranscribing) {
+                                                        onTranscribeRecording(item)
+                                                    }
+                                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                            )
+                                        }
                                     }
 
                                     if (showSummaryPane) {
@@ -1227,69 +1239,6 @@ fun LibraryScreen(
                                                         }
                                                     }
                                                 }
-
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                                ) {
-                                                    OutlinedButton(
-                                                        onClick = {
-                                                            onEmailMeeting(item, expandedSegments, expandedSummary, expandedActionItems)
-                                                        },
-                                                        border = BorderStroke(1.dp, DriftColors.InkBlack),
-                                                        shape = RoundedCornerShape(18.dp),
-                                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                                        modifier = Modifier
-                                                            .weight(1f)
-                                                            .height(32.dp)
-                                                    ) {
-                                                        Text(
-                                                            text = "EMAIL .TXT",
-                                                            color = DriftColors.InkBlack,
-                                                            fontSize = 10.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            letterSpacing = 0.5.sp
-                                                        )
-                                                    }
-                                                    OutlinedButton(
-                                                        onClick = {
-                                                            onShareSummaryMarkdown(item, expandedSummary, expandedActionItems)
-                                                        },
-                                                        border = BorderStroke(1.dp, DriftColors.Hairline),
-                                                        shape = RoundedCornerShape(18.dp),
-                                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                                        modifier = Modifier
-                                                            .weight(1f)
-                                                            .height(32.dp)
-                                                    ) {
-                                                        Text(
-                                                            text = "SHARE",
-                                                            color = DriftColors.InkBlack,
-                                                            fontSize = 10.sp,
-                                                            fontWeight = FontWeight.SemiBold,
-                                                            letterSpacing = 0.5.sp
-                                                        )
-                                                    }
-                                                    OutlinedButton(
-                                                        onClick = {
-                                                            onShareAiPromptPack(item, expandedSegments, expandedSummary, expandedActionItems)
-                                                        },
-                                                        border = BorderStroke(1.dp, DriftColors.BlueInk),
-                                                        shape = RoundedCornerShape(18.dp),
-                                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                                                        modifier = Modifier
-                                                            .weight(1f)
-                                                            .height(32.dp)
-                                                    ) {
-                                                        Text(
-                                                            text = "AI PROMPT",
-                                                            color = DriftColors.BlueInk,
-                                                            fontSize = 10.sp,
-                                                            fontWeight = FontWeight.SemiBold,
-                                                            letterSpacing = 0.5.sp
-                                                        )
-                                                    }
-                                                }
                                             }
                                         }
                                     } else {
@@ -1434,6 +1383,36 @@ private fun MinimalWaveformScrubber(
             strokeWidth = 1.8.dp.toPx(),
             cap = StrokeCap.Round
         )
+    }
+}
+
+@Composable
+private fun MobileActionIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    highlighted: Boolean = false,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = if (highlighted) DriftColors.IceWash.copy(alpha = 0.55f) else DriftColors.CanvasWhite,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (highlighted) DriftColors.AcousticBlue.copy(alpha = 0.5f) else DriftColors.Hairline
+        ),
+        modifier = Modifier
+            .size(44.dp)
+            .clickable(onClick = onClick)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = tint,
+                modifier = Modifier.size(22.dp)
+            )
+        }
     }
 }
 
