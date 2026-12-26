@@ -11,6 +11,8 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.SystemClock
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -125,6 +127,7 @@ class MainActivity : ComponentActivity() {
     private val drivePickerSessionFlow = MutableStateFlow<DrivePickerSession?>(null)
     private var pendingDriveEmail: String? = null
     private var pendingDriveAction: PendingDriveAction = PendingDriveAction.PICK_FOLDER
+    private var driveAuthLaunchElapsedMs: Long = 0L
 
     private lateinit var db: DriftDatabase
     private lateinit var settingsStore: DriftSettingsStore
@@ -212,23 +215,52 @@ class MainActivity : ComponentActivity() {
     private val googleDriveAuthLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        if (result.resultCode != Activity.RESULT_OK) {
+        val elapsedMs = if (driveAuthLaunchElapsedMs > 0L) {
+            SystemClock.elapsedRealtime() - driveAuthLaunchElapsedMs
+        } else {
+            null
+        }
+        driveAuthLaunchElapsedMs = 0L
+
+        val data = result.data
+        if (data == null) {
             driveSyncBusyFlow.value = false
-            driveStatusFlow.value = "Google Drive permission was not granted"
+            if (result.resultCode != Activity.RESULT_OK) {
+                val info = GoogleDriveApiClient.classifyCancelledResolutionWithoutData(elapsedMs)
+                Log.w(
+                    "DriftDriveAuth",
+                    "Drive auth resolution returned resultCode=${result.resultCode} with null data (elapsedMs=$elapsedMs)"
+                )
+                driveNeedsOAuthSetupHintFlow.value = info.needsOAuthSetupHint
+                driveStatusFlow.value = info.userMessage
+            } else {
+                driveStatusFlow.value = "Google Drive returned an empty authorization result"
+            }
             return@registerForActivityResult
         }
+
+        // Always inspect the returned Intent via Play Services even when resultCode != RESULT_OK:
+        // Play Services embeds the real Status (e.g. 8 UNREGISTERED_ON_API_CONSOLE,
+        // 10 DEVELOPER_ERROR, or 16 Account reauth failed) inside RESULT_CANCELED intents.
         runCatching {
             val authResult = Identity.getAuthorizationClient(this)
-                .getAuthorizationResultFromIntent(result.data)
+                .getAuthorizationResultFromIntent(data)
+            if (!GoogleDriveApiClient.hasRequiredDriveScope(authResult.grantedScopes)) {
+                driveSyncBusyFlow.value = false
+                driveStatusFlow.value = "Google Drive file access checkbox was not selected — please retry and allow Drive access."
+                return@registerForActivityResult
+            }
             val token = authResult.accessToken
             if (token.isNullOrBlank()) {
                 driveSyncBusyFlow.value = false
                 driveStatusFlow.value = "Google Drive did not return an access token"
             } else {
-                onDriveAuthorized(token, pendingDriveEmail, pendingDriveAction)
+                val email = pendingDriveEmail?.takeIf { it.isNotBlank() }
+                    ?: authResult.toGoogleSignInAccount()?.email
+                onDriveAuthorized(token, email, pendingDriveAction)
             }
         }.onFailure { err ->
-            handleDriveAuthError(err)
+            handleDriveAuthError(err, elapsedMs)
         }
     }
 
@@ -271,18 +303,24 @@ class MainActivity : ComponentActivity() {
                     .awaitTask()
                 if (authResult.hasResolution() && authResult.pendingIntent != null) {
                     val req = IntentSenderRequest.Builder(authResult.pendingIntent!!.intentSender).build()
+                    driveAuthLaunchElapsedMs = SystemClock.elapsedRealtime()
                     googleDriveAuthLauncher.launch(req)
+                } else if (!GoogleDriveApiClient.hasRequiredDriveScope(authResult.grantedScopes)) {
+                    driveSyncBusyFlow.value = false
+                    driveStatusFlow.value = "Google Drive file access permission was not granted — please retry."
                 } else {
                     val token = authResult.accessToken
                     if (token.isNullOrBlank()) {
                         driveSyncBusyFlow.value = false
                         driveStatusFlow.value = "Could not obtain Google Drive access token"
                     } else {
-                        onDriveAuthorized(token, email, action)
+                        val resolvedKnownEmail = email?.takeIf { it.isNotBlank() }
+                            ?: authResult.toGoogleSignInAccount()?.email
+                        onDriveAuthorized(token, resolvedKnownEmail, action)
                     }
                 }
             }.onFailure { err ->
-                handleDriveAuthError(err)
+                handleDriveAuthError(err, elapsedMs = null)
             }
         }
     }
@@ -360,29 +398,40 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleDriveAuthError(err: Throwable) {
+    private fun handleDriveAuthError(err: Throwable, elapsedMs: Long? = null) {
         driveSyncBusyFlow.value = false
         val apiEx = err as? ApiException
         val code = apiEx?.statusCode
         val rawMsg = err.message.orEmpty()
-        val isConfigError = code == 10 || code == 8 ||
-            rawMsg.contains("DEVELOPER_ERROR", ignoreCase = true) ||
-            rawMsg.contains("10:") ||
-            rawMsg.contains("not configured", ignoreCase = true)
+        Log.w("DriftDriveAuth", "Drive authorization failed (code=$code, elapsedMs=$elapsedMs): $rawMsg", err)
 
-        if (isConfigError) {
-            driveNeedsOAuthSetupHintFlow.value = true
-            driveStatusFlow.value = "Google Drive OAuth client needs one-time setup for this APK (see steps below)."
-        } else if (code == 16) {
-            driveStatusFlow.value = "Google Drive connection cancelled"
-        } else {
-            driveStatusFlow.value = "Google Drive error${if (code != null) " ($code)" else ""}: ${rawMsg.ifBlank { "check internet connection" }}"
-        }
+        val info = GoogleDriveApiClient.classifyAuthError(
+            statusCode = code,
+            rawMessage = rawMsg,
+            elapsedMs = elapsedMs
+        )
+        driveNeedsOAuthSetupHintFlow.value = info.needsOAuthSetupHint
+        driveStatusFlow.value = info.userMessage
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_PENDING_DRIVE_EMAIL, pendingDriveEmail)
+        outState.putString(STATE_PENDING_DRIVE_ACTION, pendingDriveAction.name)
+        outState.putLong(STATE_DRIVE_AUTH_LAUNCH_MS, driveAuthLaunchElapsedMs)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+
+        if (savedInstanceState != null) {
+            pendingDriveEmail = savedInstanceState.getString(STATE_PENDING_DRIVE_EMAIL)
+            pendingDriveAction = savedInstanceState.getString(STATE_PENDING_DRIVE_ACTION)
+                ?.let { runCatching { PendingDriveAction.valueOf(it) }.getOrNull() }
+                ?: PendingDriveAction.PICK_FOLDER
+            driveAuthLaunchElapsedMs = savedInstanceState.getLong(STATE_DRIVE_AUTH_LAUNCH_MS, 0L)
+        }
 
         db = DriftDatabase.get(this)
         settingsStore = DriftSettingsStore.get(this)
@@ -1186,5 +1235,11 @@ class MainActivity : ComponentActivity() {
             runCatching { unbindService(connection) }
         }
         super.onDestroy()
+    }
+
+    companion object {
+        private const val STATE_PENDING_DRIVE_EMAIL = "pending_drive_email"
+        private const val STATE_PENDING_DRIVE_ACTION = "pending_drive_action"
+        private const val STATE_DRIVE_AUTH_LAUNCH_MS = "drive_auth_launch_ms"
     }
 }

@@ -857,4 +857,71 @@ class DriftSmokeTest {
         assertTrue(body.contains("--test_boundary\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"name\":\"Drift_Meetings.csv\"}"))
         assertTrue(body.contains("--test_boundary\r\nContent-Type: text/csv\r\n\r\na,b\n1,2\n\r\n--test_boundary--"))
     }
+
+    @Test
+    fun googleDriveAuthErrorClassificationAndScopeChecksWorkCorrectly() {
+        // Code 8 (UNREGISTERED_ON_API_CONSOLE) and code 10 (DEVELOPER_ERROR) trigger OAuth setup hint
+        val unregistered = com.drift.recorder.sync.GoogleDriveApiClient.classifyAuthError(
+            statusCode = 8,
+            rawMessage = "8: UNREGISTERED_ON_API_CONSOLE"
+        )
+        assertTrue(unregistered.needsOAuthSetupHint)
+        assertTrue(unregistered.userMessage.contains("UNREGISTERED_ON_API_CONSOLE"))
+
+        val devErr = com.drift.recorder.sync.GoogleDriveApiClient.classifyAuthError(
+            statusCode = 10,
+            rawMessage = "10: DEVELOPER_ERROR"
+        )
+        assertTrue(devErr.needsOAuthSetupHint)
+
+        // Code 16 with "Account reauth failed" (Play Services missing/mismatched SHA-1) triggers setup hint
+        val reauthFailed = com.drift.recorder.sync.GoogleDriveApiClient.classifyAuthError(
+            statusCode = 16,
+            rawMessage = "16: Account reauth failed.",
+            elapsedMs = 400L
+        )
+        assertTrue(reauthFailed.needsOAuthSetupHint)
+        assertTrue(reauthFailed.userMessage.contains("Account reauth failed"))
+
+        // Code 16 genuine user cancel after viewing consent screen (> 1.5s) does NOT show setup hint
+        val userCancel = com.drift.recorder.sync.GoogleDriveApiClient.classifyAuthError(
+            statusCode = 16,
+            rawMessage = "16: CANCELED",
+            elapsedMs = 4_000L
+        )
+        assertFalse(userCancel.needsOAuthSetupHint)
+        assertTrue(userCancel.userMessage.contains("cancelled", ignoreCase = true))
+
+        // Null-data RESULT_CANCELED returning instantly (< 1.5s) flags OAuth setup mismatch
+        val instantNullCancel = com.drift.recorder.sync.GoogleDriveApiClient.classifyCancelledResolutionWithoutData(
+            elapsedMs = 250L
+        )
+        assertTrue(instantNullCancel.needsOAuthSetupHint)
+
+        val slowNullCancel = com.drift.recorder.sync.GoogleDriveApiClient.classifyCancelledResolutionWithoutData(
+            elapsedMs = 5_000L
+        )
+        assertFalse(slowNullCancel.needsOAuthSetupHint)
+
+        // Network error code 7 is classified as network error, not OAuth config error
+        val netErr = com.drift.recorder.sync.GoogleDriveApiClient.classifyAuthError(
+            statusCode = 7,
+            rawMessage = "7: NETWORK_ERROR"
+        )
+        assertFalse(netErr.needsOAuthSetupHint)
+        assertTrue(netErr.userMessage.contains("network", ignoreCase = true))
+
+        // Granted scope check detects unchecked Drive file permission on granular consent screen
+        assertTrue(
+            com.drift.recorder.sync.GoogleDriveApiClient.hasRequiredDriveScope(
+                listOf("https://www.googleapis.com/auth/drive.file")
+            )
+        )
+        assertFalse(
+            com.drift.recorder.sync.GoogleDriveApiClient.hasRequiredDriveScope(
+                listOf("email", "profile")
+            )
+        )
+        assertTrue(com.drift.recorder.sync.GoogleDriveApiClient.hasRequiredDriveScope(emptyList()))
+    }
 }

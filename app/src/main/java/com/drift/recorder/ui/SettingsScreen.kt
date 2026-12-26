@@ -579,8 +579,37 @@ fun SettingsScreen(
                     )
                 }
 
-                // Publisher/developer OAuth registration details (only shown if OAuth client isn't live yet)
-                AnimatedVisibility(visible = driveNeedsOAuthSetupHint) {
+                var showOAuthSetupCard by remember(driveNeedsOAuthSetupHint) {
+                    mutableStateOf(driveNeedsOAuthSetupHint)
+                }
+
+                if (!settings.isDriveConnected || driveNeedsOAuthSetupHint) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showOAuthSetupCard = !showOAuthSetupCard }
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "OAuth setup & APK SHA-1 fingerprint",
+                            color = DriftColors.InkBlack.copy(alpha = 0.65f),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = if (showOAuthSetupCard) "HIDE" else "SHOW",
+                            color = DriftColors.BlueInk,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.6.sp
+                        )
+                    }
+                }
+
+                // Publisher/developer OAuth registration details (auto-expanded on OAuth config/reauth error)
+                AnimatedVisibility(visible = showOAuthSetupCard) {
                     Surface(
                         color = DriftColors.CanvasWhite,
                         shape = RoundedCornerShape(10.dp),
@@ -599,10 +628,11 @@ fun SettingsScreen(
                                 letterSpacing = 0.8.sp
                             )
                             Text(
-                                text = "Set up once by the app publisher in console.cloud.google.com (no billing; works for all public users):\n" +
-                                    "1. Enable Google Drive API.\n" +
-                                    "2. OAuth Consent Screen → External → add non-sensitive scope drive.file → Publish to Production.\n" +
-                                    "3. Clients → Create Android Client with package & SHA-1 below:",
+                                text = "Set up once in console.cloud.google.com (no billing; works for all public users):\n" +
+                                    "1. APIs & Services → Library → Enable Google Drive API.\n" +
+                                    "2. Google Auth Platform → Audience → External → Publish App (or add your email under Test users).\n" +
+                                    "3. Google Auth Platform → Data Access → Add non-sensitive scope drive.file.\n" +
+                                    "4. Google Auth Platform → Clients → Create Client → Android with package & SHA-1 below (wait 2–5 min):",
                                 color = DriftColors.InkBlack.copy(alpha = 0.82f),
                                 fontSize = 11.sp,
                                 lineHeight = 16.sp
