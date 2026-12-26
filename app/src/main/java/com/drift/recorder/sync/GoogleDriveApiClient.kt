@@ -56,6 +56,11 @@ data class DriveSyncReport(
     val needsReauth: Boolean = false
 )
 
+data class DriveAuthErrorInfo(
+    val userMessage: String,
+    val needsOAuthSetupHint: Boolean
+)
+
 /**
  * Lightweight, zero-SDK-bloat Google Drive REST API v3 client using Google Play Services
  * [Identity.getAuthorizationClient] for native Android account authorization and background
@@ -98,8 +103,112 @@ object GoogleDriveApiClient {
             val result = Identity.getAuthorizationClient(context)
                 .authorize(buildAuthRequest(accountEmail))
                 .awaitTask()
-            if (result.hasResolution()) null else result.accessToken?.takeIf { it.isNotBlank() }
+            if (result.hasResolution()) {
+                null
+            } else if (!hasRequiredDriveScope(result.grantedScopes)) {
+                null
+            } else {
+                result.accessToken?.takeIf { it.isNotBlank() }
+            }
         }.getOrNull()
+    }
+
+    /**
+     * Checks that the granted scopes returned by Google Play Services include [DRIVE_SCOPE]
+     * (handles Google's granular consent screen where a user can tap Continue without ticking
+     * the Drive checkbox). Empty lists are tolerated for older Play Services responses that omit
+     * the grantedScopes extra when a valid access token is returned.
+     */
+    internal fun hasRequiredDriveScope(grantedScopes: List<String>?): Boolean {
+        if (grantedScopes.isNullOrEmpty()) return true
+        return grantedScopes.any { it.equals(DRIVE_SCOPE, ignoreCase = true) }
+    }
+
+    /**
+     * Classifies a Play Services `AuthorizationClient` failure so unregistered/mismatched
+     * Android OAuth clients (`8: UNREGISTERED_ON_API_CONSOLE`, `10: DEVELOPER_ERROR`,
+     * `16: Account reauth failed`, or sub-1.5s auto-dismissed resolutions) surface actionable
+     * OAuth setup diagnostics instead of a misleading user-denial message.
+     */
+    internal fun classifyAuthError(
+        statusCode: Int?,
+        rawMessage: String?,
+        elapsedMs: Long? = null
+    ): DriveAuthErrorInfo {
+        val msg = rawMessage.orEmpty().trim()
+        val isInstantAutoDismiss = elapsedMs != null && elapsedMs in 0L..1_500L
+        val mentionsReauthOrConfig = msg.contains("DEVELOPER_ERROR", ignoreCase = true) ||
+            msg.contains("UNREGISTERED_ON_API_CONSOLE", ignoreCase = true) ||
+            msg.contains("Account reauth failed", ignoreCase = true) ||
+            msg.contains("reauth", ignoreCase = true) ||
+            msg.contains("not configured", ignoreCase = true) ||
+            msg.contains("not registered", ignoreCase = true) ||
+            msg.contains("10:")
+
+        val isConfigError = statusCode == 10 ||
+            statusCode == 8 ||
+            mentionsReauthOrConfig ||
+            (statusCode == 16 && isInstantAutoDismiss)
+
+        return when {
+            isConfigError -> {
+                val detail = buildString {
+                    if (statusCode != null) append("code $statusCode")
+                    if (msg.isNotBlank()) {
+                        if (isNotEmpty()) append(" — ")
+                        append(msg)
+                    }
+                }
+                DriveAuthErrorInfo(
+                    userMessage = "Google Drive OAuth setup required for this APK" +
+                        (if (detail.isNotBlank()) " ($detail)" else "") +
+                        ". Verify the Android OAuth client SHA-1, Google Drive API, and OAuth Audience/Test Users below.",
+                    needsOAuthSetupHint = true
+                )
+            }
+
+            statusCode == 16 -> DriveAuthErrorInfo(
+                userMessage = "Google Drive permission was not granted (cancelled).",
+                needsOAuthSetupHint = false
+            )
+
+            statusCode == 7 -> DriveAuthErrorInfo(
+                userMessage = "Google Drive network error (code 7) — check internet connection and retry.",
+                needsOAuthSetupHint = false
+            )
+
+            statusCode == 4 || statusCode == 5 -> DriveAuthErrorInfo(
+                userMessage = "Google account needs sign-in (code $statusCode) — check your Google account in Android Settings.",
+                needsOAuthSetupHint = false
+            )
+
+            else -> DriveAuthErrorInfo(
+                userMessage = "Google Drive error${if (statusCode != null) " ($statusCode)" else ""}: ${msg.ifBlank { "check internet connection" }}",
+                needsOAuthSetupHint = false
+            )
+        }
+    }
+
+    /**
+     * Classifies an `Activity.RESULT_CANCELED` callback from Play Services when `result.data` is
+     * completely null. Sub-1.5s dismissals indicate Play Services rejected the app before showing
+     * a consent dialog (typically missing/mismatched Android OAuth client SHA-1 or unapproved
+     * account on a Testing consent screen).
+     */
+    internal fun classifyCancelledResolutionWithoutData(elapsedMs: Long?): DriveAuthErrorInfo {
+        val isInstantAutoDismiss = elapsedMs != null && elapsedMs in 0L..1_500L
+        return if (isInstantAutoDismiss) {
+            DriveAuthErrorInfo(
+                userMessage = "Google Play Services closed authorization immediately without showing consent. " +
+                    "Verify the Android OAuth client package & SHA-1, Google Drive API, and OAuth Audience/Test Users below.",
+                needsOAuthSetupHint = true
+            )
+        } else {
+            DriveAuthErrorInfo(
+                userMessage = "Google Drive permission was not granted. If no Google consent prompt appeared, tap OAuth Setup below to check this APK's SHA-1.",
+                needsOAuthSetupHint = false
+            )
+        }
     }
 
     /**

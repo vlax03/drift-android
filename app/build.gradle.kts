@@ -24,8 +24,8 @@ android {
         applicationId = "com.drift.recorder" // Lock permanently before v1.0.0 release
         minSdk = 29
         targetSdk = 35
-        versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 505
-        versionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.5.5"
+        versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 506
+        versionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.5.6"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

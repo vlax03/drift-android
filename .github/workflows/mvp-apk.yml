@@ -75,34 +75,36 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew assembleDebug
 
-      - name: Package v0.5.5 Bundled MVP APK & checksum
+      - name: Package v0.5.6 Bundled MVP APK & checksum
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.5.5-mvp.apk
-          (cd dist && sha256sum drift-v0.5.5-mvp.apk > SHA256SUMS.txt)
-          ls -lh dist/drift-v0.5.5-mvp.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.5.6-mvp.apk
+          (cd dist && sha256sum drift-v0.5.6-mvp.apk > SHA256SUMS.txt)
+          ls -lh dist/drift-v0.5.6-mvp.apk
           cat dist/SHA256SUMS.txt
 
       - name: Clean up temporary keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/drift-signing.jks"
 
-      - name: Publish v0.5.5 (Public-Ready Google Drive Sync)
+      - name: Publish v0.5.6 (Google Drive OAuth Fix & Diagnostics)
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v0.5.5
-          name: Drift v0.5.5 (Public-Ready Google Drive Sync)
+          tag_name: v0.5.6
+          name: Drift v0.5.6 (Google Drive OAuth Fix & Diagnostics)
           prerelease: true
           body: |
             ### Direct Android App Download (APK Only)
-            **[Download `drift-v0.5.5-mvp.apk`](https://github.com/vlax03/drift-android/releases/download/v0.5.5/drift-v0.5.5-mvp.apk)** *(Android 10+ `arm64-v8a` app + bundled Standard offline speech models only — contains no GitHub repo/source files; ignore GitHub's auto-generated `Source code (zip/tar.gz)` links below).*
+            **[Download `drift-v0.5.6-mvp.apk`](https://github.com/vlax03/drift-android/releases/download/v0.5.6/drift-v0.5.6-mvp.apk)** *(Android 10+ `arm64-v8a` app + bundled Standard offline speech models only — contains no GitHub repo/source files; ignore GitHub's auto-generated `Source code (zip/tar.gz)` links below).*
 
-            ### What's New in `v0.5.5`
-            - **Public-Ready, Privacy-First Google Drive Sync (`drive.file`, `$0`):**
-              - Switched from the restricted `drive` scope to Google's **non-sensitive `drive.file` scope** so anyone who installs the public APK can connect **their own Google Drive** without restricted-scope blocks or paid security audits.
-              - Drift can only access folders and files it creates in each user's Google Drive (never their unrelated private Drive files), and users can move their Drift project folder anywhere inside Google Drive later while keeping auto-sync working.
-              - Added a 1-tap **`+ CREATE "Drift" FOLDER`** shortcut alongside **`+ NEW CUSTOM FOLDER`** inside the in-app Drive Project Location Picker for first-time users.
-            - Signed with Drift's permanent signing key (seamless in-place upgrade over `v0.5.4`).
+            ### What's Fixed in `v0.5.6`
+            - **Fixed Google Drive Authorization Result & Error Handling (`MainActivity`, `GoogleDriveApiClient`):**
+              - Always parses Google Play Services `getAuthorizationResultFromIntent(data)` even when the resolution activity returns `RESULT_CANCELED`, so Play Services errors (`8: UNREGISTERED_ON_API_CONSOLE`, `10: DEVELOPER_ERROR`, `16: Account reauth failed`, `7: NETWORK_ERROR`) are no longer swallowed behind a misleading `"Google Drive permission was not granted"` message.
+              - Detects Play Services `[16] Account reauth failed` and sub-1.5s auto-dismissed consent resolutions, automatically surfacing the real Play Services status code and the **OAuth Setup & APK SHA-1** card.
+              - Validates that the `drive.file` scope checkbox was actually granted on Google's granular consent screen, and preserves pending Drive auth state across Activity recreation.
+            - **Updated In-App OAuth Setup Card (`SettingsScreen`):**
+              - Added an always-accessible **OAuth setup & APK SHA-1 fingerprint** toggle with updated Google Cloud **Google Auth Platform** steps and 1-tap SHA-1 copy.
+            - Signed with Drift's permanent signing key (seamless in-place upgrade over `v0.5.5`).
           files: |
-            dist/drift-v0.5.5-mvp.apk
+            dist/drift-v0.5.6-mvp.apk
             dist/SHA256SUMS.txt
