@@ -1,7 +1,7 @@
 {
-  "versionCode": 501,
-  "versionName": "0.5.1",
-  "apkUrl": "https://github.com/vlax03/drift-android/releases/download/v0.5.1/drift-v0.5.1-mvp.apk",
-  "sha256": "19e2e2804b38f848c0dc73d5e66cd895e28bebf761bfc45c210bc8cc0d0dbbd9",
-  "notes": "Email structured .txt export, local on-device summarizer, auto-transcribe on battery/cellular, Google Workspace Hub, and Wi-Fi Laptop Bridge."
+  "versionCode": 503,
+  "versionName": "0.5.3",
+  "apkUrl": "https://github.com/vlax03/drift-android/releases/download/v0.5.3/drift-v0.5.3-mvp.apk",
+  "sha256": "047597f9439daf688cf332f7023a9f5c36c6df27a1026090e329f8f89844a049",
+  "notes": "Share exports rich CSV directly, Trim silence fixed and OFF by default, and simpler 1-tap Save to Google Drive + Auto-Export Sync Folder."
 }
