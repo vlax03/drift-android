@@ -64,12 +64,14 @@ data class DriveSyncReport(
 object GoogleDriveApiClient {
 
     /**
-     * Full Drive scope lets the user browse any existing folder/project in their Google Drive,
-     * create new project folders, and upsert synced files directly inside that location.
+     * Non-sensitive, public-ready per-file Drive scope ($0, no CASA audit required for public apps):
+     * lets each user connect their own Google Drive, create/browse project folders owned by Drift,
+     * and sync files directly into their chosen folder without exposing unrelated private Drive files.
      */
-    const val DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
+    const val DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
     const val ROOT_FOLDER_ID = "root"
     const val ROOT_FOLDER_NAME = "My Drive"
+    const val DEFAULT_PROJECT_FOLDER_NAME = "Drift"
 
     private const val FOLDER_MIME = "application/vnd.google-apps.folder"
     private const val API_BASE = "https://www.googleapis.com/drive/v3"
@@ -101,8 +103,8 @@ object GoogleDriveApiClient {
     }
 
     /**
-     * Reads the running APK's signing certificate SHA-1 fingerprint (AA:BB:CC:...) so users
-     * setting up their own free Google Cloud OAuth Client can copy it in one tap.
+     * Reads the running APK's signing certificate SHA-1 fingerprint (AA:BB:CC:...) so publishers
+     * registering the free Google Cloud Android OAuth Client can copy it in one tap.
      */
     @Suppress("DEPRECATION")
     fun getAppSigningSha1(context: Context): String = runCatching {
@@ -128,8 +130,8 @@ object GoogleDriveApiClient {
     }
 
     /**
-     * Lists non-trashed subfolders inside [parentId]. When [parentId] is `"root"`, also appends
-     * any Shared Drives available to the account (for Google Workspace users).
+     * Lists non-trashed Drift project folders inside [parentId]. With `drive.file` scope, Google
+     * returns folders created by Drift (even if the user later moved them in Google Drive).
      */
     suspend fun listFolders(
         accessToken: String,
@@ -150,21 +152,6 @@ object GoogleDriveApiClient {
             val name = obj.optString("name", "")
             if (id.isNotBlank() && name.isNotBlank()) {
                 folders += DriveFolderItem(id = id, name = name, isSharedDrive = false)
-            }
-        }
-
-        if (parentId == ROOT_FOLDER_ID) {
-            runCatching {
-                val drivesResp = executeJsonGet("$API_BASE/drives?pageSize=50&fields=drives(id,name)", accessToken)
-                val drivesArr = drivesResp.optJSONArray("drives") ?: JSONArray()
-                for (i in 0 until drivesArr.length()) {
-                    val obj = drivesArr.optJSONObject(i) ?: continue
-                    val id = obj.optString("id", "")
-                    val name = obj.optString("name", "")
-                    if (id.isNotBlank() && name.isNotBlank()) {
-                        folders += DriveFolderItem(id = id, name = name, isSharedDrive = true)
-                    }
-                }
             }
         }
         folders

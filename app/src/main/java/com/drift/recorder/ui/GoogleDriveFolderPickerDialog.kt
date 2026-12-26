@@ -19,7 +19,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Folder
@@ -57,8 +57,8 @@ import com.drift.recorder.sync.GoogleDriveApiClient
 import kotlinx.coroutines.launch
 
 /**
- * Interactive in-app Google Drive browser allowing the user to navigate My Drive & Shared Drives,
- * drill into project folders, create a new folder in place, and select a target sync location.
+ * Interactive in-app Google Drive browser allowing each user to create or choose a project
+ * folder inside their own Google Drive using Google's privacy-first `drive.file` scope.
  */
 @Composable
 fun GoogleDriveFolderPickerDialog(
@@ -101,6 +101,29 @@ fun GoogleDriveFolderPickerDialog(
         }
     }
 
+    fun createAndEnterFolder(name: String) {
+        val targetName = name.trim()
+        if (targetName.isEmpty() || isCreatingFolder) return
+        isCreatingFolder = true
+        errorMessage = null
+        scope.launch {
+            runCatching {
+                GoogleDriveApiClient.createFolder(
+                    accessToken = accessToken,
+                    name = targetName,
+                    parentId = currentFolder.id
+                )
+            }.onSuccess { created ->
+                newFolderName = ""
+                showNewFolderInput = false
+                pathStack.add(created)
+            }.onFailure { err ->
+                errorMessage = err.message ?: "Failed to create folder"
+            }
+            isCreatingFolder = false
+        }
+    }
+
     LaunchedEffect(currentFolder.id) {
         loadCurrentFolder()
     }
@@ -111,7 +134,7 @@ fun GoogleDriveFolderPickerDialog(
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "Select Drive Location",
+                    text = "Select Drive Project Location",
                     color = DriftColors.InkBlack,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
@@ -149,7 +172,7 @@ fun GoogleDriveFolderPickerDialog(
                                 modifier = Modifier.size(32.dp)
                             ) {
                                 Icon(
-                                    Icons.Default.ArrowBack,
+                                    Icons.AutoMirrored.Filled.ArrowBack,
                                     contentDescription = "Up one folder",
                                     tint = DriftColors.InkBlack,
                                     modifier = Modifier.size(18.dp)
@@ -203,27 +226,7 @@ fun GoogleDriveFolderPickerDialog(
                         )
                         Button(
                             enabled = newFolderName.trim().isNotEmpty() && !isCreatingFolder,
-                            onClick = {
-                                val targetName = newFolderName.trim()
-                                isCreatingFolder = true
-                                errorMessage = null
-                                scope.launch {
-                                    runCatching {
-                                        GoogleDriveApiClient.createFolder(
-                                            accessToken = accessToken,
-                                            name = targetName,
-                                            parentId = currentFolder.id
-                                        )
-                                    }.onSuccess { created ->
-                                        newFolderName = ""
-                                        showNewFolderInput = false
-                                        pathStack.add(created)
-                                    }.onFailure { err ->
-                                        errorMessage = err.message ?: "Failed to create folder"
-                                    }
-                                    isCreatingFolder = false
-                                }
-                            },
+                            onClick = { createAndEnterFolder(newFolderName) },
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = DriftColors.InkBlack,
                                 contentColor = DriftColors.CanvasWhite
@@ -276,26 +279,55 @@ fun GoogleDriveFolderPickerDialog(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(180.dp),
-                                verticalArrangement = Arrangement.Center,
+                                    .padding(vertical = 14.dp, horizontal = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 Text(
-                                    text = "No subfolders here",
-                                    color = DriftColors.InkBlack.copy(alpha = 0.5f),
-                                    fontSize = 13.sp
+                                    text = if (currentFolder.id == GoogleDriveApiClient.ROOT_FOLDER_ID) {
+                                        "Create a project folder in your Google Drive"
+                                    } else {
+                                        "Ready to sync into ${currentFolder.name}"
+                                    },
+                                    color = DriftColors.InkBlack,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium
                                 )
-                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = "For your privacy, Drift only accesses folders it creates (never your private files). You can move any Drift folder anywhere in Google Drive later.",
+                                    color = DriftColors.InkBlack.copy(alpha = 0.58f),
+                                    fontSize = 11.sp,
+                                    lineHeight = 16.sp
+                                )
+                                if (currentFolder.id == GoogleDriveApiClient.ROOT_FOLDER_ID) {
+                                    Button(
+                                        enabled = !isCreatingFolder,
+                                        onClick = { createAndEnterFolder(GoogleDriveApiClient.DEFAULT_PROJECT_FOLDER_NAME) },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = DriftColors.BlueInk,
+                                            contentColor = DriftColors.CanvasWhite
+                                        ),
+                                        shape = RoundedCornerShape(18.dp),
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                                        modifier = Modifier.height(36.dp)
+                                    ) {
+                                        Text(
+                                            text = if (isCreatingFolder) "CREATING..." else "+ CREATE \"Drift\" FOLDER",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
                                 OutlinedButton(
                                     onClick = { showNewFolderInput = true },
                                     border = BorderStroke(1.dp, DriftColors.Hairline),
                                     shape = RoundedCornerShape(18.dp)
                                 ) {
                                     Text(
-                                        text = "+ NEW FOLDER",
-                                        color = DriftColors.BlueInk,
+                                        text = "+ NEW CUSTOM FOLDER",
+                                        color = DriftColors.InkBlack,
                                         fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold
+                                        fontWeight = FontWeight.SemiBold
                                     )
                                 }
                             }
