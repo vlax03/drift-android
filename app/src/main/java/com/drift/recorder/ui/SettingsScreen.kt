@@ -50,6 +50,7 @@ import com.drift.recorder.BuildConfig
 import com.drift.recorder.data.DriftSettings
 import com.drift.recorder.data.InputValidator
 import com.drift.recorder.sync.CloudSyncWorker
+import com.drift.recorder.sync.GoogleDriveApiClient
 import com.drift.recorder.sync.GoogleWorkspaceSetup
 import com.drift.recorder.sync.LaptopBridgeState
 import com.drift.recorder.sync.TranscriptExporter
@@ -63,10 +64,17 @@ fun SettingsScreen(
     pendingSyncCount: Int,
     totalBytesFreed: Long,
     laptopBridge: LaptopBridgeState,
+    driveSyncBusy: Boolean,
+    driveStatusMessage: String?,
+    driveNeedsOAuthSetupHint: Boolean,
     autoExportStatus: String?,
     onUpdateSettings: ((DriftSettings) -> DriftSettings) -> Unit,
     onTranscribeNow: () -> Unit,
     onSyncNow: () -> Unit,
+    onConnectGoogleDrive: () -> Unit,
+    onChooseDriveFolder: () -> Unit,
+    onSyncGoogleDriveNow: () -> Unit,
+    onDisconnectGoogleDrive: () -> Unit,
     onSaveMeetingsToDrive: () -> Unit,
     onSaveActionItemsToDrive: () -> Unit,
     onSaveReportToDrive: () -> Unit,
@@ -80,11 +88,14 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     var openHelpKey by remember { mutableStateOf<String?>(null) }
     var copiedScriptBanner by remember { mutableStateOf(false) }
+    var copiedSha1Banner by remember { mutableStateOf(false) }
     var isTestingWebhook by remember { mutableStateOf(false) }
     var webhookTestResult by remember { mutableStateOf<WebhookTestResult?>(null) }
+    var showQuickShareTools by remember { mutableStateOf(false) }
     var showAdvancedSheetsSync by remember {
         mutableStateOf(settings.cloudSyncEnabled || settings.cloudSyncWebhookUrl.isNotBlank())
     }
+    val appSha1 = remember { GoogleDriveApiClient.getAppSigningSha1(context) }
 
     fun toggleHelp(key: String) {
         openHelpKey = if (openHelpKey == key) null else key
@@ -369,223 +380,454 @@ fun SettingsScreen(
         }
 
         HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
-        MinimalSectionLabel("GOOGLE WORKSPACE ($0)")
+        MinimalSectionLabel("GOOGLE DRIVE SYNC ($0)")
 
-        // 1-Tap Save directly to the phone's signed-in Google Drive (zero setup, zero OAuth/Apps Script)
+        // Primary card: Connect Google Drive -> Pick Account -> Pick Project/Folder Location -> Auto-Sync
         Surface(
             color = DriftColors.IceWash.copy(alpha = 0.55f),
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text(
-                    text = "1-TAP SAVE TO GOOGLE DRIVE",
-                    color = DriftColors.BlueInk,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp
-                )
-                Text(
-                    text = "Uses the Google account already signed into your phone — zero setup. CSV files open directly in Google Sheets on your laptop.",
-                    color = DriftColors.InkBlack.copy(alpha = 0.78f),
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = onSaveMeetingsToDrive,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = DriftColors.InkBlack,
-                            contentColor = DriftColors.CanvasWhite
-                        ),
-                        shape = RoundedCornerShape(22.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(38.dp)
-                    ) {
-                        Text(
-                            text = "MEETINGS CSV",
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.6.sp
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = onSaveActionItemsToDrive,
-                        border = BorderStroke(1.dp, DriftColors.InkBlack),
-                        shape = RoundedCornerShape(22.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(38.dp)
-                    ) {
-                        Text(
-                            text = "TASKS CSV",
-                            color = DriftColors.InkBlack,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.6.sp
-                        )
-                    }
-                }
-                OutlinedButton(
-                    onClick = onSaveReportToDrive,
-                    border = BorderStroke(1.dp, DriftColors.BlueInk),
-                    shape = RoundedCornerShape(22.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(36.dp)
-                ) {
+                if (!settings.isDriveConnected) {
                     Text(
-                        text = "SAVE FULL FIELD REPORT (.TXT) TO DRIVE",
-                        color = DriftColors.BlueInk,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.7.sp
-                    )
-                }
-            }
-        }
-
-        // Auto-Export Folder (Android SAF OpenDocumentTree)
-        Surface(
-            color = DriftColors.CanvasWhite,
-            shape = RoundedCornerShape(12.dp),
-            border = BorderStroke(1.dp, DriftColors.Hairline),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "AUTO-EXPORT SYNC FOLDER",
+                        text = "DIRECT GOOGLE DRIVE SYNC",
                         color = DriftColors.BlueInk,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 1.sp
                     )
-                    HelpBubble(
-                        active = openHelpKey == "auto_export_folder",
-                        onClick = { toggleHelp("auto_export_folder") }
-                    )
-                }
-                AnimatedVisibility(visible = openHelpKey == "auto_export_folder") {
-                    HelpCallout(
-                        "Pick a folder once and Drift automatically updates Drift_Meetings.csv, Drift_Action_Items.csv, and Drift_Field_Report.txt after every recording."
-                    )
-                }
-                if (settings.autoExportFolderUri.isBlank()) {
                     Text(
-                        text = "Pick any phone or cloud-synced folder to automatically keep CSV & report files updated.",
-                        color = DriftColors.InkBlack.copy(alpha = 0.7f),
+                        text = "Connect your Google account and pick a Drive folder (project location). Drift automatically syncs your Meetings CSV, Action Items CSV, and structured .txt reports straight into that folder.",
+                        color = DriftColors.InkBlack.copy(alpha = 0.8f),
                         fontSize = 12.sp,
                         lineHeight = 17.sp
                     )
-                    OutlinedButton(
-                        onClick = onPickAutoExportFolder,
-                        border = BorderStroke(1.dp, DriftColors.InkBlack),
-                        shape = RoundedCornerShape(22.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    Button(
+                        onClick = onConnectGoogleDrive,
+                        enabled = !driveSyncBusy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DriftColors.InkBlack,
+                            contentColor = DriftColors.CanvasWhite
+                        ),
+                        shape = RoundedCornerShape(24.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(38.dp)
+                            .height(44.dp)
                     ) {
                         Text(
-                            text = "CHOOSE FOLDER",
-                            color = DriftColors.InkBlack,
-                            fontSize = 11.sp,
+                            text = if (driveSyncBusy) "CONNECTING..." else "CONNECT GOOGLE DRIVE",
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.8.sp
+                            letterSpacing = 0.9.sp
                         )
                     }
                 } else {
-                    Text(
-                        text = "Folder: ${settings.autoExportFolderLabel.ifBlank { "Selected" }}",
-                        color = DriftColors.InkBlack,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    // Connected account header
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Button(
-                            onClick = onSyncAutoExportFolderNow,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = DriftColors.InkBlack,
-                                contentColor = DriftColors.CanvasWhite
-                            ),
-                            shape = RoundedCornerShape(22.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                            modifier = Modifier
-                                .weight(1.2f)
-                                .height(36.dp)
-                        ) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "SYNC NOW",
+                                text = "GOOGLE ACCOUNT",
+                                color = DriftColors.BlueInk,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.7.sp
+                                letterSpacing = 0.9.sp
+                            )
+                            Text(
+                                text = settings.driveAccountEmail,
+                                color = DriftColors.InkBlack,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = "SWITCH",
+                                color = DriftColors.BlueInk,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.6.sp,
+                                modifier = Modifier.clickable(enabled = !driveSyncBusy) {
+                                    onConnectGoogleDrive()
+                                }
+                            )
+                            Text(
+                                text = "DISCONNECT",
+                                color = DriftColors.InkBlack.copy(alpha = 0.55f),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.6.sp,
+                                modifier = Modifier.clickable(enabled = !driveSyncBusy) {
+                                    onDisconnectGoogleDrive()
+                                }
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = DriftColors.Hairline, thickness = 0.7.dp)
+
+                    // Project / Folder Location row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "DRIVE LOCATION (PROJECT FOLDER)",
+                                color = DriftColors.BlueInk,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.9.sp
+                            )
+                            Text(
+                                text = if (settings.driveFolderId.isNotBlank()) {
+                                    settings.driveFolderPath.ifBlank { GoogleDriveApiClient.ROOT_FOLDER_NAME }
+                                } else {
+                                    "Not selected — tap Choose Location"
+                                },
+                                color = if (settings.driveFolderId.isNotBlank()) {
+                                    DriftColors.InkBlack
+                                } else {
+                                    DriftColors.InkBlack.copy(alpha = 0.55f)
+                                },
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium
                             )
                         }
                         OutlinedButton(
-                            onClick = onPickAutoExportFolder,
-                            border = BorderStroke(1.dp, DriftColors.Hairline),
-                            shape = RoundedCornerShape(22.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(36.dp)
+                            onClick = onChooseDriveFolder,
+                            enabled = !driveSyncBusy,
+                            border = BorderStroke(1.dp, DriftColors.InkBlack),
+                            shape = RoundedCornerShape(18.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier.height(34.dp)
                         ) {
                             Text(
-                                text = "CHANGE",
+                                text = if (settings.driveFolderId.isNotBlank()) "CHANGE" else "CHOOSE",
                                 color = DriftColors.InkBlack,
                                 fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
+                                fontWeight = FontWeight.Bold,
                                 letterSpacing = 0.6.sp
                             )
                         }
-                        OutlinedButton(
-                            onClick = onClearAutoExportFolder,
-                            border = BorderStroke(1.dp, DriftColors.Hairline),
-                            shape = RoundedCornerShape(22.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                            modifier = Modifier
-                                .weight(0.9f)
-                                .height(36.dp)
+                    }
+
+                    HelpToggleRow(
+                        helpKey = "drive_auto_sync",
+                        openHelpKey = openHelpKey,
+                        onToggleHelp = ::toggleHelp,
+                        title = "Auto-sync after recording",
+                        helpText = "Automatically uploads updated Drift_Meetings.csv, Drift_Action_Items.csv, and per-meeting .txt / .csv reports into your chosen Drive location.",
+                        checked = settings.driveAutoSyncEnabled,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(driveAutoSyncEnabled = v) } }
+                    )
+
+                    HelpToggleRow(
+                        helpKey = "drive_wifi_only",
+                        openHelpKey = openHelpKey,
+                        onToggleHelp = ::toggleHelp,
+                        title = "Drive sync on Wi-Fi only",
+                        helpText = "OFF (default) syncs over cellular or Wi-Fi right away in the field. Turn ON to wait for Wi-Fi.",
+                        checked = settings.driveSyncWifiOnly,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(driveSyncWifiOnly = v) } }
+                    )
+
+                    Button(
+                        onClick = {
+                            if (settings.driveFolderId.isBlank()) onChooseDriveFolder()
+                            else onSyncGoogleDriveNow()
+                        },
+                        enabled = !driveSyncBusy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DriftColors.InkBlack,
+                            contentColor = DriftColors.CanvasWhite
+                        ),
+                        shape = RoundedCornerShape(24.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(42.dp)
+                    ) {
+                        Text(
+                            text = when {
+                                driveSyncBusy -> "SYNCING TO DRIVE..."
+                                settings.driveFolderId.isBlank() -> "CHOOSE DRIVE LOCATION"
+                                else -> "SYNC TO DRIVE NOW"
+                            },
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.9.sp
+                        )
+                    }
+                }
+
+                driveStatusMessage?.let { msg ->
+                    Text(
+                        text = msg,
+                        color = if (msg.startsWith("✓")) DriftColors.BlueInk else DriftColors.InkBlack,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                // Helpful 1-tap SHA-1 card shown automatically if Google OAuth client isn't registered yet
+                AnimatedVisibility(visible = driveNeedsOAuthSetupHint) {
+                    Surface(
+                        color = DriftColors.CanvasWhite,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, DriftColors.BlueInk.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = "CLEAR",
-                                color = DriftColors.InkBlack.copy(alpha = 0.65f),
+                                text = "ONE-TIME FREE GOOGLE CLOUD SETUP ($0)",
+                                color = DriftColors.BlueInk,
                                 fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 0.6.sp
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp
+                            )
+                            Text(
+                                text = "Google requires one free Android OAuth Client in console.cloud.google.com (no billing):\n" +
+                                    "1. Enable Google Drive API.\n" +
+                                    "2. OAuth Consent Screen → External → add your email under Test users.\n" +
+                                    "3. Clients → Create Android Client with package & SHA-1 below:",
+                                color = DriftColors.InkBlack.copy(alpha = 0.82f),
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp
+                            )
+                            Text(
+                                text = "Package: ${context.packageName}\nSHA-1: $appSha1",
+                                color = DriftColors.InkBlack,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 10.sp,
+                                lineHeight = 15.sp
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("Drift APK SHA-1", appSha1))
+                                    copiedSha1Banner = true
+                                },
+                                border = BorderStroke(1.dp, DriftColors.BlueInk),
+                                shape = RoundedCornerShape(18.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(34.dp)
+                            ) {
+                                Text(
+                                    text = if (copiedSha1Banner) "SHA-1 COPIED ✓" else "COPY SHA-1 FINGERPRINT",
+                                    color = DriftColors.BlueInk,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.7.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collapsible manual quick-save / local folder export options
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { showQuickShareTools = !showQuickShareTools }
+                .padding(vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Manual upload & local sync folder",
+                color = DriftColors.InkBlack.copy(alpha = 0.72f),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = if (showQuickShareTools) "HIDE" else "SHOW",
+                color = DriftColors.BlueInk,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.7.sp
+            )
+        }
+
+        AnimatedVisibility(visible = showQuickShareTools) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Surface(
+                    color = DriftColors.CanvasWhite,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, DriftColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "1-TAP UPLOAD TO GOOGLE DRIVE APP",
+                            color = DriftColors.BlueInk,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onSaveMeetingsToDrive,
+                                border = BorderStroke(1.dp, DriftColors.InkBlack),
+                                shape = RoundedCornerShape(20.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                            ) {
+                                Text(
+                                    text = "MEETINGS CSV",
+                                    color = DriftColors.InkBlack,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onSaveActionItemsToDrive,
+                                border = BorderStroke(1.dp, DriftColors.InkBlack),
+                                shape = RoundedCornerShape(20.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                            ) {
+                                Text(
+                                    text = "TASKS CSV",
+                                    color = DriftColors.InkBlack,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onSaveReportToDrive,
+                            border = BorderStroke(1.dp, DriftColors.BlueInk),
+                            shape = RoundedCornerShape(20.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(34.dp)
+                        ) {
+                            Text(
+                                text = "UPLOAD FULL REPORT (.TXT)",
+                                color = DriftColors.BlueInk,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
                             )
                         }
                     }
                 }
-                autoExportStatus?.let { status ->
-                    Text(
-                        text = status,
-                        color = if (status.startsWith("✓")) DriftColors.BlueInk else DriftColors.InkBlack.copy(alpha = 0.7f),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium
-                    )
+
+                Surface(
+                    color = DriftColors.CanvasWhite,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, DriftColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "LOCAL AUTO-EXPORT FOLDER",
+                            color = DriftColors.BlueInk,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp
+                        )
+                        if (settings.autoExportFolderUri.isBlank()) {
+                            OutlinedButton(
+                                onClick = onPickAutoExportFolder,
+                                border = BorderStroke(1.dp, DriftColors.InkBlack),
+                                shape = RoundedCornerShape(20.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(36.dp)
+                            ) {
+                                Text(
+                                    text = "CHOOSE PHONE FOLDER",
+                                    color = DriftColors.InkBlack,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = "Folder: ${settings.autoExportFolderLabel.ifBlank { "Selected" }}",
+                                color = DriftColors.InkBlack,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = onSyncAutoExportFolderNow,
+                                    border = BorderStroke(1.dp, DriftColors.InkBlack),
+                                    shape = RoundedCornerShape(20.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .weight(1.2f)
+                                        .height(34.dp)
+                                ) {
+                                    Text("SYNC NOW", color = DriftColors.InkBlack, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                }
+                                OutlinedButton(
+                                    onClick = onPickAutoExportFolder,
+                                    border = BorderStroke(1.dp, DriftColors.Hairline),
+                                    shape = RoundedCornerShape(20.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(34.dp)
+                                ) {
+                                    Text("CHANGE", color = DriftColors.InkBlack, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                                OutlinedButton(
+                                    onClick = onClearAutoExportFolder,
+                                    border = BorderStroke(1.dp, DriftColors.Hairline),
+                                    shape = RoundedCornerShape(20.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .weight(0.9f)
+                                        .height(34.dp)
+                                ) {
+                                    Text("CLEAR", color = DriftColors.InkBlack.copy(alpha = 0.65f), fontSize = 10.sp)
+                                }
+                            }
+                        }
+                        autoExportStatus?.let { status ->
+                            Text(
+                                text = status,
+                                color = if (status.startsWith("✓")) DriftColors.BlueInk else DriftColors.InkBlack.copy(alpha = 0.7f),
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
                 }
             }
         }

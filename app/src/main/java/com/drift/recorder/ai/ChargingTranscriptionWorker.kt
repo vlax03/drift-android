@@ -211,6 +211,9 @@ class ChargingTranscriptionWorker(
                     )
                 }
             }
+            if (finalSettings.driveAutoSyncEnabled && finalSettings.isDriveLocationReady) {
+                com.drift.recorder.sync.GoogleDriveSyncWorker.schedule(applicationContext, finalSettings)
+            }
             if (finalSettings.cloudSyncEnabled && CloudSyncWorker.isValidWebhookUrl(finalSettings.cloudSyncWebhookUrl)) {
                 CloudSyncWorker.schedule(applicationContext, finalSettings)
             }

@@ -811,4 +811,46 @@ class DriftSmokeTest {
         assertTrue(lines[1].contains("[ ] Alex:"))
         assertTrue(lines[2].endsWith("\"\",\"\""))
     }
+
+    @Test
+    fun googleDriveApiClientFormattingAndWorkerConstraintsWorkCorrectly() {
+        val disconnected = DriftSettings()
+        assertFalse(disconnected.isDriveConnected)
+        assertFalse(disconnected.isDriveLocationReady)
+
+        val accountOnly = DriftSettings(driveAccountEmail = "field@example.com")
+        assertTrue(accountOnly.isDriveConnected)
+        assertFalse(accountOnly.isDriveLocationReady)
+
+        val ready = accountOnly.copy(
+            driveFolderId = "folder-123",
+            driveFolderPath = "My Drive / Field Projects"
+        )
+        assertTrue(ready.isDriveLocationReady)
+
+        // Default Drive sync works on cellular or Wi-Fi; Wi-Fi-only toggle enforces UNMETERED
+        val cellularConstraints = com.drift.recorder.sync.GoogleDriveSyncWorker.buildConstraints(ready)
+        assertEquals(NetworkType.CONNECTED, cellularConstraints.requiredNetworkType)
+        val wifiConstraints = com.drift.recorder.sync.GoogleDriveSyncWorker.buildConstraints(
+            ready.copy(driveSyncWifiOnly = true)
+        )
+        assertEquals(NetworkType.UNMETERED, wifiConstraints.requiredNetworkType)
+
+        // Drive query literal escaping handles quotes & backslashes safely
+        assertEquals("Alex\\'s\\\\Folder", com.drift.recorder.sync.GoogleDriveApiClient.escapeDriveQueryLiteral("Alex's\\Folder"))
+        assertEquals("2026-12-26_Site_Walk", com.drift.recorder.sync.GoogleDriveApiClient.buildMeetingFileBaseName("2026-12-26", "Site Walk"))
+
+        // Multipart upload body contains metadata + content boundaries
+        val body = String(
+            com.drift.recorder.sync.GoogleDriveApiClient.buildMultipartBody(
+                metadataJson = """{"name":"Drift_Meetings.csv"}""",
+                mimeType = "text/csv",
+                contentBytes = "a,b\n1,2\n".toByteArray(Charsets.UTF_8),
+                boundary = "test_boundary"
+            ),
+            Charsets.UTF_8
+        )
+        assertTrue(body.contains("--test_boundary\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"name\":\"Drift_Meetings.csv\"}"))
+        assertTrue(body.contains("--test_boundary\r\nContent-Type: text/csv\r\n\r\na,b\n1,2\n\r\n--test_boundary--"))
+    }
 }
