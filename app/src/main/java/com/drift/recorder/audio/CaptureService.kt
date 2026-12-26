@@ -127,7 +127,7 @@ class CaptureService : Service() {
         super.onCreate()
         cryptoStore = CryptoAudioStore.get(this)
         modelDownloader = ModelDownloader(this)
-        settingsStore = DriftSettingsStore(this)
+        settingsStore = DriftSettingsStore.get(this)
         speechEngine = LocalSpeechEngine(modelDownloader.modelsDir)
         dao = DriftDatabase.get(this).dao()
         audioManager = getSystemService(AudioManager::class.java)
@@ -640,11 +640,15 @@ class CaptureService : Service() {
                 val rms = sqrt(sumSq / read).toFloat().coerceIn(0f, 1f)
                 val wallNow = System.currentTimeMillis()
                 val audioOffsetMs = trimmer.savedDurationMs
-                val vadSamples = if (read == chunkSamples) floatBuffer else floatBuffer.copyOf(read)
-
-                val (isSpeech, utterances) = speechEngine.acceptAudioForVad(vadSamples, audioOffsetMs, wallNow)
-                if (!chargeOnly) {
-                    utterances.forEach { utteranceQueue.trySend(it) }
+                val isSpeech = if (trimSilence) {
+                    val vadSamples = if (read == chunkSamples) floatBuffer else floatBuffer.copyOf(read)
+                    val (speech, utterances) = speechEngine.acceptAudioForVad(vadSamples, audioOffsetMs, wallNow)
+                    if (!chargeOnly) {
+                        utterances.forEach { utteranceQueue.trySend(it) }
+                    }
+                    speech
+                } else {
+                    true
                 }
 
                 val frameByteLen = read * 2

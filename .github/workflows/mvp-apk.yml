@@ -59,30 +59,35 @@ jobs:
       - name: Build bundled debug APK
         run: ./gradlew assembleDebug
 
-      - name: Package v0.5.2 Bundled MVP APK & checksum
+      - name: Package v0.5.3 Bundled MVP APK & checksum
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.5.2-mvp.apk
-          (cd dist && sha256sum drift-v0.5.2-mvp.apk > SHA256SUMS.txt)
-          ls -lh dist/drift-v0.5.2-mvp.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.5.3-mvp.apk
+          (cd dist && sha256sum drift-v0.5.3-mvp.apk > SHA256SUMS.txt)
+          ls -lh dist/drift-v0.5.3-mvp.apk
           cat dist/SHA256SUMS.txt
 
-      - name: Publish v0.5.2 (Condensed Mobile Action Bar + Email .TXT & Local Summarizer)
+      - name: Publish v0.5.3 (CSV Share + 1-Tap Google Drive + Silence Trim Fix)
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v0.5.2
-          name: Drift v0.5.2 (Condensed Mobile UI + Email .TXT & Local Summarizer)
+          tag_name: v0.5.3
+          name: Drift v0.5.3 (CSV Share + 1-Tap Google Drive + Silence Trim Fix)
           prerelease: true
           body: |
             ### Direct Android App Download (APK Only)
-            **[Download `drift-v0.5.2-mvp.apk`](https://github.com/vlax03/drift-android/releases/download/v0.5.2/drift-v0.5.2-mvp.apk)** *(Android 10+ `arm64-v8a` app + bundled offline speech models only — contains no GitHub repo/source files; ignore GitHub's auto-generated `Source code (zip/tar.gz)` links below).*
+            **[Download `drift-v0.5.3-mvp.apk`](https://github.com/vlax03/drift-android/releases/download/v0.5.3/drift-v0.5.3-mvp.apk)** *(Android 10+ `arm64-v8a` app + bundled offline speech models only — contains no GitHub repo/source files; ignore GitHub's auto-generated `Source code (zip/tar.gz)` links below).*
 
-            ### What's New in `v0.5.2`
-            - **Condensed, Mobile-First Library Action Bar:**
-              - Removed redundant bottom `EMAIL .TXT` / `SHARE` / `AI PROMPT` buttons under Action Items.
-              - Gave the 6 action buttons (**Edit**, **Email .txt**, **AI Prompt**, **Share**, **CSV**, **Delete**) their own full-width row with generous **44dp mobile touch targets** and crisp **22dp icons** for effortless thumb tapping.
-              - Moved **RE-TRANSCRIBE** cleanly onto the `TRANSCRIPT` tab switcher row (matching **REFRESH** on the `SUMMARY` tab) so nothing gets cramped or clipped on narrow screens.
-            - Includes all `v0.5.0`/`v0.5.1` features: automatic post-capture transcription on battery & cellular, 100% local on-device summarizer, structured `.txt` email export, upgraded $0 Google Workspace Hub, and Wi-Fi Laptop Bridge.
+            ### What's New in `v0.5.3`
+            - **Fixed Silence Trimming Bug & Default OFF:**
+              - **Trim silence** is now **OFF by default** (including on upgrades from earlier builds) so Drift records 100% unmodified audio unless you explicitly turn it on.
+              - Fixed the root cause where toggling **Trim silence** OFF in Settings still trimmed audio during capture (`MainActivity` and `CaptureService` now share one live `DriftSettingsStore` singleton, and VAD is completely bypassed when trimming is OFF).
+            - **CSV Share & Even Roomier Mobile Toolbar:**
+              - The **Share** button on expanded recordings now exports a Google Sheets-ready `.csv` (including Summary & Action Items) directly.
+              - Removed the redundant CSV icon button, leaving **5 spacious 48dp mobile buttons** (**Edit**, **Email .txt**, **AI Prompt**, **Share CSV**, **Delete**).
+            - **Simpler, Zero-Setup Google Workspace ($0):**
+              - **1-Tap Save to Google Drive:** Directly saves Meetings CSV (opens in Google Sheets), Action Items CSV, or the full structured `.txt` Field Report using the Google account already signed into your phone — zero Apps Script or OAuth setup needed.
+              - **Auto-Export Sync Folder:** Pick a folder once via Android's native folder picker and Drift automatically updates `Drift_Meetings.csv`, `Drift_Action_Items.csv`, and `Drift_Field_Report.txt` after every recording.
+              - Optional hands-free Apps Script live sync remains tucked neatly under **Advanced: Live background Sheets sync**.
           files: |
-            dist/drift-v0.5.2-mvp.apk
+            dist/drift-v0.5.3-mvp.apk
             dist/SHA256SUMS.txt

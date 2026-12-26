@@ -68,6 +68,7 @@ import com.drift.recorder.data.RecordingEntity
 import com.drift.recorder.data.SyncStatus
 import com.drift.recorder.security.CryptoAudioStore
 import com.drift.recorder.sync.CloudSyncWorker
+import com.drift.recorder.sync.GoogleDriveExporter
 import com.drift.recorder.sync.LaptopBridgeServer
 import com.drift.recorder.sync.TranscriptExporter
 import com.drift.recorder.ui.CaptureScreen
@@ -97,6 +98,7 @@ class MainActivity : ComponentActivity() {
     private var stateCollectJob: Job? = null
     private var pendingStartCapture = false
     private val serviceState = MutableStateFlow(CaptureState())
+    private val autoExportStatusFlow = MutableStateFlow<String?>(null)
 
     private lateinit var db: DriftDatabase
     private lateinit var settingsStore: DriftSettingsStore
@@ -141,12 +143,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val folderPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        runCatching {
+            contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }
+        val label = GoogleDriveExporter.readableFolderName(uri)
+        settingsStore.update {
+            it.copy(
+                autoExportFolderUri = uri.toString(),
+                autoExportFolderLabel = label
+            )
+        }
+        autoExportStatusFlow.value = "Syncing to $label..."
+        lifecycleScope.launch {
+            val res = GoogleDriveExporter.syncToAutoExportFolder(this@MainActivity, uri.toString())
+            autoExportStatusFlow.value = if (res.ok) "✓ ${res.message}" else "✗ ${res.message}"
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
         db = DriftDatabase.get(this)
-        settingsStore = DriftSettingsStore(this)
+        settingsStore = DriftSettingsStore.get(this)
         cryptoStore = CryptoAudioStore.get(this)
         player = EncryptedPcmPlayer(this, cryptoStore)
         modelDownloader = ModelDownloader(this)
@@ -187,6 +213,7 @@ class MainActivity : ComponentActivity() {
         val playback by player.state.collectAsState()
         val settings by settingsStore.settings.collectAsState()
         val laptopBridgeState by laptopBridge.state.collectAsState()
+        val autoExportStatus by autoExportStatusFlow.collectAsState()
 
         val pendingChargeCount by db.dao().observePendingCount().collectAsState(initial = 0)
         val pendingSyncCount by db.dao().observePendingSyncCount().collectAsState(initial = 0)
@@ -261,6 +288,9 @@ class MainActivity : ComponentActivity() {
                 if (current.cloudSyncEnabled && CloudSyncWorker.isValidWebhookUrl(current.cloudSyncWebhookUrl)) {
                     CloudSyncWorker.schedule(this@MainActivity, current)
                 }
+                if (current.autoExportFolderUri.isNotBlank()) {
+                    GoogleDriveExporter.syncToAutoExportFolder(this@MainActivity, current.autoExportFolderUri)
+                }
             }
         }
 
@@ -278,6 +308,9 @@ class MainActivity : ComponentActivity() {
                 val current = settingsStore.current
                 if (current.cloudSyncEnabled && CloudSyncWorker.isValidWebhookUrl(current.cloudSyncWebhookUrl)) {
                     CloudSyncWorker.schedule(this@MainActivity, current)
+                }
+                if (current.autoExportFolderUri.isNotBlank()) {
+                    GoogleDriveExporter.syncToAutoExportFolder(this@MainActivity, current.autoExportFolderUri)
                 }
             }
         }
@@ -548,17 +581,14 @@ class MainActivity : ComponentActivity() {
                                 markPendingSyncIfEnabled(recId)
                             }
                         },
-                        onShareText = { rec, segs, sum, acts ->
-                            TranscriptExporter.shareText(this@MainActivity, rec, segs, sum, acts)
+                        onShareCsv = { rec, segs, sum, acts ->
+                            TranscriptExporter.shareCsvFile(this@MainActivity, rec, segs, sum, acts)
                         },
                         onShareAiPromptPack = { rec, segs, sum, acts ->
                             TranscriptExporter.shareAiPromptPack(this@MainActivity, rec, segs, sum, acts)
                         },
                         onEmailMeeting = { rec, segs, sum, acts ->
                             TranscriptExporter.emailSingleMeeting(this@MainActivity, rec, segs, sum, acts)
-                        },
-                        onExportCsv = { rec, segs ->
-                            TranscriptExporter.shareCsvFile(this@MainActivity, rec, segs)
                         },
                         onExportFilteredBatchCsv = { filteredRecs ->
                             lifecycleScope.launch(Dispatchers.IO) {
@@ -604,12 +634,47 @@ class MainActivity : ComponentActivity() {
                         pendingSyncCount = pendingSyncCount,
                         totalBytesFreed = totalBytesFreed,
                         laptopBridge = laptopBridgeState,
+                        autoExportStatus = autoExportStatus,
                         onUpdateSettings = ::applySettingsUpdate,
                         onTranscribeNow = {
                             requestTranscription(null, "$pendingChargeCount pending recordings")
                         },
                         onSyncNow = {
                             CloudSyncWorker.syncNow(this@MainActivity, settingsStore.current)
+                        },
+                        onSaveMeetingsToDrive = {
+                            uiScope.launch {
+                                GoogleDriveExporter.saveMeetingsCsvToDrive(this@MainActivity)
+                            }
+                        },
+                        onSaveActionItemsToDrive = {
+                            uiScope.launch {
+                                GoogleDriveExporter.saveActionItemsCsvToDrive(this@MainActivity)
+                            }
+                        },
+                        onSaveReportToDrive = {
+                            uiScope.launch {
+                                GoogleDriveExporter.saveStructuredReportToDrive(this@MainActivity)
+                            }
+                        },
+                        onPickAutoExportFolder = {
+                            folderPickerLauncher.launch(null)
+                        },
+                        onSyncAutoExportFolderNow = {
+                            val uri = settingsStore.current.autoExportFolderUri
+                            if (uri.isNotBlank()) {
+                                autoExportStatusFlow.value = "Syncing..."
+                                uiScope.launch {
+                                    val res = GoogleDriveExporter.syncToAutoExportFolder(this@MainActivity, uri)
+                                    autoExportStatusFlow.value = if (res.ok) "✓ ${res.message}" else "✗ ${res.message}"
+                                }
+                            }
+                        },
+                        onClearAutoExportFolder = {
+                            applySettingsUpdate {
+                                it.copy(autoExportFolderUri = "", autoExportFolderLabel = "")
+                            }
+                            autoExportStatusFlow.value = null
                         },
                         onTestDingDong = {
                             uiScope.launch {

@@ -63,9 +63,16 @@ fun SettingsScreen(
     pendingSyncCount: Int,
     totalBytesFreed: Long,
     laptopBridge: LaptopBridgeState,
+    autoExportStatus: String?,
     onUpdateSettings: ((DriftSettings) -> DriftSettings) -> Unit,
     onTranscribeNow: () -> Unit,
     onSyncNow: () -> Unit,
+    onSaveMeetingsToDrive: () -> Unit,
+    onSaveActionItemsToDrive: () -> Unit,
+    onSaveReportToDrive: () -> Unit,
+    onPickAutoExportFolder: () -> Unit,
+    onSyncAutoExportFolderNow: () -> Unit,
+    onClearAutoExportFolder: () -> Unit,
     onTestDingDong: () -> Unit,
     onToggleLaptopBridge: (Boolean) -> Unit
 ) {
@@ -75,6 +82,9 @@ fun SettingsScreen(
     var copiedScriptBanner by remember { mutableStateOf(false) }
     var isTestingWebhook by remember { mutableStateOf(false) }
     var webhookTestResult by remember { mutableStateOf<WebhookTestResult?>(null) }
+    var showAdvancedSheetsSync by remember {
+        mutableStateOf(settings.cloudSyncEnabled || settings.cloudSyncWebhookUrl.isNotBlank())
+    }
 
     fun toggleHelp(key: String) {
         openHelpKey = if (openHelpKey == key) null else key
@@ -144,7 +154,7 @@ fun SettingsScreen(
             openHelpKey = openHelpKey,
             onToggleHelp = ::toggleHelp,
             title = "Trim silence",
-            helpText = "Skips dead air while keeping a 0.25s pre-roll before speech starts. Example: a 20-minute recording with 30% silence uses ~25 MB instead of ~37 MB.",
+            helpText = "OFF (default) records 100% unmodified raw audio without cutting pauses. Turn ON to skip dead air while keeping a 0.25s pre-roll before speech starts.",
             checked = settings.trimSilenceDuringCapture,
             onCheckedChange = { v -> onUpdateSettings { it.copy(trimSilenceDuringCapture = v) } }
         )
@@ -359,231 +369,477 @@ fun SettingsScreen(
         }
 
         HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
-        MinimalSectionLabel("GOOGLE WORKSPACE HUB ($0)")
+        MinimalSectionLabel("GOOGLE WORKSPACE ($0)")
 
-        HelpToggleRow(
-            helpKey = "sheets_sync",
-            openHelpKey = openHelpKey,
-            onToggleHelp = ::toggleHelp,
-            title = "Google Sheets & Drive Hub",
-            helpText = "Automatically syncs summaries, action items (with checkboxes & deadlines), People tab, and formatted Google Docs into your free Google Drive so your laptop, Gemini, Claude, or ChatGPT can access them anytime.",
-            checked = settings.cloudSyncEnabled,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(cloudSyncEnabled = v) } }
-        )
-
-        AnimatedVisibility(visible = settings.cloudSyncEnabled) {
-            val webhookErr = InputValidator.validateWebhookError(settings.cloudSyncWebhookUrl)
-            val webhookValid = InputValidator.isValidHttpsWebhookUrl(settings.cloudSyncWebhookUrl)
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                // Built-in 3-step guided wizard so Google setup takes ~60 seconds with zero GitHub hunting
-                Surface(
-                    color = DriftColors.IceWash.copy(alpha = 0.55f),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.fillMaxWidth()
+        // 1-Tap Save directly to the phone's signed-in Google Drive (zero setup, zero OAuth/Apps Script)
+        Surface(
+            color = DriftColors.IceWash.copy(alpha = 0.55f),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "1-TAP SAVE TO GOOGLE DRIVE",
+                    color = DriftColors.BlueInk,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp
+                )
+                Text(
+                    text = "Uses the Google account already signed into your phone — zero setup. CSV files open directly in Google Sheets on your laptop.",
+                    color = DriftColors.InkBlack.copy(alpha = 0.78f),
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    Button(
+                        onClick = onSaveMeetingsToDrive,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DriftColors.InkBlack,
+                            contentColor = DriftColors.CanvasWhite
+                        ),
+                        shape = RoundedCornerShape(22.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp)
                     ) {
                         Text(
-                            text = "QUICK 3-STEP GOOGLE SETUP",
-                            color = DriftColors.BlueInk,
+                            text = "MEETINGS CSV",
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
-                            letterSpacing = 1.sp
+                            letterSpacing = 0.6.sp
                         )
+                    }
+                    OutlinedButton(
+                        onClick = onSaveActionItemsToDrive,
+                        border = BorderStroke(1.dp, DriftColors.InkBlack),
+                        shape = RoundedCornerShape(22.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp)
+                    ) {
                         Text(
-                            text = "1. On your laptop open sheets.new → Extensions → Apps Script.\n" +
-                                "2. Paste the Drift script → Deploy → New deployment → Web app (Execute as: Me, Access: Anyone).\n" +
-                                "3. Paste the Web App URL below and tap TEST.",
-                            color = DriftColors.InkBlack.copy(alpha = 0.8f),
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp
+                            text = "TASKS CSV",
+                            color = DriftColors.InkBlack,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.6.sp
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = {
-                                    val script = GoogleWorkspaceSetup.buildAppsScript(settings.cloudSyncSecret)
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("Drift Google Apps Script", script))
-                                    copiedScriptBanner = true
-                                },
-                                border = BorderStroke(1.dp, DriftColors.InkBlack),
-                                shape = RoundedCornerShape(20.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(34.dp)
-                            ) {
-                                Text(
-                                    text = if (copiedScriptBanner) "SCRIPT COPIED ✓" else "COPY SCRIPT",
-                                    color = DriftColors.InkBlack,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.7.sp
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    val script = GoogleWorkspaceSetup.buildAppsScript(settings.cloudSyncSecret)
-                                    TranscriptExporter.sharePlainText(
-                                        context = context,
-                                        subject = "Drift Google Workspace Hub Script",
-                                        body = "Paste into sheets.new -> Extensions -> Apps Script -> Deploy as Web App:\n\n$script",
-                                        chooserTitle = "Send setup script to laptop"
-                                    )
-                                },
-                                border = BorderStroke(1.dp, DriftColors.BlueInk),
-                                shape = RoundedCornerShape(20.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(34.dp)
-                            ) {
-                                Text(
-                                    text = "SEND TO LAPTOP",
-                                    color = DriftColors.BlueInk,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.7.sp
-                                )
-                            }
-                        }
                     }
                 }
+                OutlinedButton(
+                    onClick = onSaveReportToDrive,
+                    border = BorderStroke(1.dp, DriftColors.BlueInk),
+                    shape = RoundedCornerShape(22.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(36.dp)
+                ) {
+                    Text(
+                        text = "SAVE FULL FIELD REPORT (.TXT) TO DRIVE",
+                        color = DriftColors.BlueInk,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.7.sp
+                    )
+                }
+            }
+        }
 
-                HelpToggleRow(
-                    helpKey = "sync_power",
-                    openHelpKey = openHelpKey,
-                    onToggleHelp = ::toggleHelp,
-                    title = "Require power to sync",
-                    helpText = "OFF (default) syncs on battery whenever network rules are met. Turn ON to wait until plugged in.",
-                    checked = settings.syncRequireCharging,
-                    onCheckedChange = { v -> onUpdateSettings { it.copy(syncRequireCharging = v) } }
-                )
-
-                HelpToggleRow(
-                    helpKey = "sync_wifi",
-                    openHelpKey = openHelpKey,
-                    onToggleHelp = ::toggleHelp,
-                    title = "Sync on Wi-Fi only",
-                    helpText = "ON (default) waits for Wi-Fi before uploading to Google Workspace. Turn OFF to also sync on cellular data.",
-                    checked = settings.syncWifiOnly,
-                    onCheckedChange = { v -> onUpdateSettings { it.copy(syncWifiOnly = v) } }
-                )
-
-                OutlinedTextField(
-                    value = settings.cloudSyncWebhookUrl,
-                    onValueChange = { url ->
-                        webhookTestResult = null
-                        onUpdateSettings { it.copy(cloudSyncWebhookUrl = url.trim()) }
-                    },
-                    label = { Text("Google Web App URL", fontSize = 12.sp) },
-                    placeholder = { Text("https://script.google.com/macros/s/.../exec", fontSize = 12.sp) },
-                    singleLine = true,
-                    isError = webhookErr != null,
-                    supportingText = webhookErr?.let { err -> { Text(err, fontSize = 11.sp) } },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = DriftColors.InkBlack,
-                        unfocusedBorderColor = DriftColors.Hairline
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                OutlinedTextField(
-                    value = settings.cloudSyncSecret,
-                    onValueChange = { sec ->
-                        copiedScriptBanner = false
-                        webhookTestResult = null
-                        onUpdateSettings { it.copy(cloudSyncSecret = sec.trim()) }
-                    },
-                    label = { Text("Secret (optional, auto-embedded in script)", fontSize = 12.sp) },
-                    singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = DriftColors.InkBlack,
-                        unfocusedBorderColor = DriftColors.Hairline
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                if (settings.cloudSyncWebhookUrl.isNotBlank()) {
+        // Auto-Export Folder (Android SAF OpenDocumentTree)
+        Surface(
+            color = DriftColors.CanvasWhite,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, DriftColors.Hairline),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "AUTO-EXPORT SYNC FOLDER",
+                        color = DriftColors.BlueInk,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    )
+                    HelpBubble(
+                        active = openHelpKey == "auto_export_folder",
+                        onClick = { toggleHelp("auto_export_folder") }
+                    )
+                }
+                AnimatedVisibility(visible = openHelpKey == "auto_export_folder") {
+                    HelpCallout(
+                        "Pick a folder once and Drift automatically updates Drift_Meetings.csv, Drift_Action_Items.csv, and Drift_Field_Report.txt after every recording."
+                    )
+                }
+                if (settings.autoExportFolderUri.isBlank()) {
+                    Text(
+                        text = "Pick any phone or cloud-synced folder to automatically keep CSV & report files updated.",
+                        color = DriftColors.InkBlack.copy(alpha = 0.7f),
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp
+                    )
+                    OutlinedButton(
+                        onClick = onPickAutoExportFolder,
+                        border = BorderStroke(1.dp, DriftColors.InkBlack),
+                        shape = RoundedCornerShape(22.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(38.dp)
+                    ) {
+                        Text(
+                            text = "CHOOSE FOLDER",
+                            color = DriftColors.InkBlack,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "Folder: ${settings.autoExportFolderLabel.ifBlank { "Selected" }}",
+                        color = DriftColors.InkBlack,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        OutlinedButton(
-                            onClick = {
-                                if (isTestingWebhook) return@OutlinedButton
-                                isTestingWebhook = true
-                                webhookTestResult = null
-                                scope.launch {
-                                    webhookTestResult = CloudSyncWorker.testConnection(
-                                        settings.cloudSyncWebhookUrl,
-                                        settings.cloudSyncSecret
-                                    )
-                                    isTestingWebhook = false
-                                }
-                            },
-                            enabled = webhookValid && !isTestingWebhook,
-                            border = BorderStroke(
-                                1.dp,
-                                if (webhookValid) DriftColors.BlueInk else DriftColors.Hairline
-                            ),
-                            shape = RoundedCornerShape(24.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(38.dp)
-                        ) {
-                            Text(
-                                text = if (isTestingWebhook) "TESTING..." else "TEST",
-                                color = if (webhookValid) DriftColors.BlueInk else DriftColors.InkBlack.copy(alpha = 0.35f),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 0.9.sp
-                            )
-                        }
-
                         Button(
-                            onClick = onSyncNow,
-                            enabled = webhookValid,
+                            onClick = onSyncAutoExportFolderNow,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = DriftColors.InkBlack,
                                 contentColor = DriftColors.CanvasWhite
                             ),
-                            shape = RoundedCornerShape(24.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            shape = RoundedCornerShape(22.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                             modifier = Modifier
-                                .weight(1.4f)
-                                .height(38.dp)
+                                .weight(1.2f)
+                                .height(36.dp)
                         ) {
                             Text(
-                                text = if (pendingSyncCount > 0) "SYNC $pendingSyncCount NOW" else "SYNC NOW",
-                                fontSize = 11.sp,
+                                text = "SYNC NOW",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.7.sp
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onPickAutoExportFolder,
+                            border = BorderStroke(1.dp, DriftColors.Hairline),
+                            shape = RoundedCornerShape(22.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp)
+                        ) {
+                            Text(
+                                text = "CHANGE",
+                                color = DriftColors.InkBlack,
+                                fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 0.9.sp
+                                letterSpacing = 0.6.sp
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onClearAutoExportFolder,
+                            border = BorderStroke(1.dp, DriftColors.Hairline),
+                            shape = RoundedCornerShape(22.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(0.9f)
+                                .height(36.dp)
+                        ) {
+                            Text(
+                                text = "CLEAR",
+                                color = DriftColors.InkBlack.copy(alpha = 0.65f),
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.6.sp
                             )
                         }
                     }
                 }
+                autoExportStatus?.let { status ->
+                    Text(
+                        text = status,
+                        color = if (status.startsWith("✓")) DriftColors.BlueInk else DriftColors.InkBlack.copy(alpha = 0.7f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+        }
 
-                webhookTestResult?.let { res ->
-                    Surface(
-                        color = if (res.ok) DriftColors.IceWash else DriftColors.Hairline.copy(alpha = 0.6f),
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = if (res.ok) "✓ ${res.message}" else "✗ ${res.message}",
-                            color = if (res.ok) DriftColors.BlueInk else DriftColors.InkBlack,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+        // Collapsible Advanced: Live Background Google Sheets Sync (Apps Script)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { showAdvancedSheetsSync = !showAdvancedSheetsSync }
+                .padding(vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Advanced: Live background Sheets sync",
+                color = DriftColors.InkBlack.copy(alpha = 0.72f),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = if (showAdvancedSheetsSync) "HIDE" else "SETUP",
+                color = DriftColors.BlueInk,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.7.sp
+            )
+        }
+
+        AnimatedVisibility(visible = showAdvancedSheetsSync) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                HelpToggleRow(
+                    helpKey = "sheets_sync",
+                    openHelpKey = openHelpKey,
+                    onToggleHelp = ::toggleHelp,
+                    title = "Enable Apps Script live sync",
+                    helpText = "Optional hands-free webhook that appends rows to a Google Sheet & creates Google Docs automatically in the background.",
+                    checked = settings.cloudSyncEnabled,
+                    onCheckedChange = { v -> onUpdateSettings { it.copy(cloudSyncEnabled = v) } }
+                )
+
+                AnimatedVisibility(visible = settings.cloudSyncEnabled) {
+                    val webhookErr = InputValidator.validateWebhookError(settings.cloudSyncWebhookUrl)
+                    val webhookValid = InputValidator.isValidHttpsWebhookUrl(settings.cloudSyncWebhookUrl)
+
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Surface(
+                            color = DriftColors.IceWash.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "APPS SCRIPT SETUP (OPTIONAL)",
+                                    color = DriftColors.BlueInk,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 1.sp
+                                )
+                                Text(
+                                    text = "1. On your laptop open sheets.new → Extensions → Apps Script.\n" +
+                                        "2. Paste the Drift script → Deploy → New deployment → Web app (Execute as: Me, Access: Anyone).\n" +
+                                        "3. Paste the Web App URL below and tap TEST.",
+                                    color = DriftColors.InkBlack.copy(alpha = 0.8f),
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val script = GoogleWorkspaceSetup.buildAppsScript(settings.cloudSyncSecret)
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("Drift Google Apps Script", script))
+                                            copiedScriptBanner = true
+                                        },
+                                        border = BorderStroke(1.dp, DriftColors.InkBlack),
+                                        shape = RoundedCornerShape(20.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(34.dp)
+                                    ) {
+                                        Text(
+                                            text = if (copiedScriptBanner) "SCRIPT COPIED ✓" else "COPY SCRIPT",
+                                            color = DriftColors.InkBlack,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 0.7.sp
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val script = GoogleWorkspaceSetup.buildAppsScript(settings.cloudSyncSecret)
+                                            TranscriptExporter.sharePlainText(
+                                                context = context,
+                                                subject = "Drift Google Workspace Hub Script",
+                                                body = "Paste into sheets.new -> Extensions -> Apps Script -> Deploy as Web App:\n\n$script",
+                                                chooserTitle = "Send setup script to laptop"
+                                            )
+                                        },
+                                        border = BorderStroke(1.dp, DriftColors.BlueInk),
+                                        shape = RoundedCornerShape(20.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(34.dp)
+                                    ) {
+                                        Text(
+                                            text = "SEND TO LAPTOP",
+                                            color = DriftColors.BlueInk,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 0.7.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        HelpToggleRow(
+                            helpKey = "sync_power",
+                            openHelpKey = openHelpKey,
+                            onToggleHelp = ::toggleHelp,
+                            title = "Require power to sync",
+                            helpText = "OFF (default) syncs on battery whenever network rules are met. Turn ON to wait until plugged in.",
+                            checked = settings.syncRequireCharging,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(syncRequireCharging = v) } }
                         )
+
+                        HelpToggleRow(
+                            helpKey = "sync_wifi",
+                            openHelpKey = openHelpKey,
+                            onToggleHelp = ::toggleHelp,
+                            title = "Sync on Wi-Fi only",
+                            helpText = "ON (default) waits for Wi-Fi before uploading to Google Workspace. Turn OFF to also sync on cellular data.",
+                            checked = settings.syncWifiOnly,
+                            onCheckedChange = { v -> onUpdateSettings { it.copy(syncWifiOnly = v) } }
+                        )
+
+                        OutlinedTextField(
+                            value = settings.cloudSyncWebhookUrl,
+                            onValueChange = { url ->
+                                webhookTestResult = null
+                                onUpdateSettings { it.copy(cloudSyncWebhookUrl = url.trim()) }
+                            },
+                            label = { Text("Google Web App URL", fontSize = 12.sp) },
+                            placeholder = { Text("https://script.google.com/macros/s/.../exec", fontSize = 12.sp) },
+                            singleLine = true,
+                            isError = webhookErr != null,
+                            supportingText = webhookErr?.let { err -> { Text(err, fontSize = 11.sp) } },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = DriftColors.InkBlack,
+                                unfocusedBorderColor = DriftColors.Hairline
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        OutlinedTextField(
+                            value = settings.cloudSyncSecret,
+                            onValueChange = { sec ->
+                                copiedScriptBanner = false
+                                webhookTestResult = null
+                                onUpdateSettings { it.copy(cloudSyncSecret = sec.trim()) }
+                            },
+                            label = { Text("Secret (optional, auto-embedded in script)", fontSize = 12.sp) },
+                            singleLine = true,
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = DriftColors.InkBlack,
+                                unfocusedBorderColor = DriftColors.Hairline
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        if (settings.cloudSyncWebhookUrl.isNotBlank()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        if (isTestingWebhook) return@OutlinedButton
+                                        isTestingWebhook = true
+                                        webhookTestResult = null
+                                        scope.launch {
+                                            webhookTestResult = CloudSyncWorker.testConnection(
+                                                settings.cloudSyncWebhookUrl,
+                                                settings.cloudSyncSecret
+                                            )
+                                            isTestingWebhook = false
+                                        }
+                                    },
+                                    enabled = webhookValid && !isTestingWebhook,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (webhookValid) DriftColors.BlueInk else DriftColors.Hairline
+                                    ),
+                                    shape = RoundedCornerShape(24.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(38.dp)
+                                ) {
+                                    Text(
+                                        text = if (isTestingWebhook) "TESTING..." else "TEST",
+                                        color = if (webhookValid) DriftColors.BlueInk else DriftColors.InkBlack.copy(alpha = 0.35f),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 0.9.sp
+                                    )
+                                }
+
+                                Button(
+                                    onClick = onSyncNow,
+                                    enabled = webhookValid,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = DriftColors.InkBlack,
+                                        contentColor = DriftColors.CanvasWhite
+                                    ),
+                                    shape = RoundedCornerShape(24.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .weight(1.4f)
+                                        .height(38.dp)
+                                ) {
+                                    Text(
+                                        text = if (pendingSyncCount > 0) "SYNC $pendingSyncCount NOW" else "SYNC NOW",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 0.9.sp
+                                    )
+                                }
+                            }
+                        }
+
+                        webhookTestResult?.let { res ->
+                            Surface(
+                                color = if (res.ok) DriftColors.IceWash else DriftColors.Hairline.copy(alpha = 0.6f),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = if (res.ok) "✓ ${res.message}" else "✗ ${res.message}",
+                                    color = if (res.ok) DriftColors.BlueInk else DriftColors.InkBlack,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
