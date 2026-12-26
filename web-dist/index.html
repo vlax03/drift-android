@@ -35,8 +35,14 @@
     fetch('/version.json', { cache: 'no-store' })
       .then(r => r.json())
       .then(v => {
-        document.getElementById('dl').href = v.apkUrl;
-        document.getElementById('meta').textContent = `v${v.versionName} · arm64-v8a`;
+        if (!v.apkUrl || !v.apkUrl.endsWith('.apk')) {
+          throw new Error('Invalid APK URL');
+        }
+        const dl = document.getElementById('dl');
+        const filename = v.apkUrl.split('/').pop() || 'drift.apk';
+        dl.href = v.apkUrl;
+        dl.setAttribute('download', filename);
+        document.getElementById('meta').textContent = `${filename} · v${v.versionName} · arm64-v8a`;
       })
       .catch(() => {
         document.getElementById('meta').textContent = 'First release coming soon';
