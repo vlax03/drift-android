@@ -28,12 +28,24 @@ data class DriftSettings(
     /** Optional SAF folder URI (e.g. Drive-synced or local folder) for automatic CSV + .txt export. */
     val autoExportFolderUri: String = "",
     val autoExportFolderLabel: String = "",
+    /** Direct Google Drive API sync: connected Google account + chosen Drive project folder. */
+    val driveAccountEmail: String = "",
+    val driveFolderId: String = "",
+    val driveFolderPath: String = "",
+    val driveAutoSyncEnabled: Boolean = true,
+    val driveSyncWifiOnly: Boolean = false,
     val cloudSyncEnabled: Boolean = false,
     val cloudSyncWebhookUrl: String = "",
     val cloudSyncSecret: String = "",
     val syncRequireCharging: Boolean = false,
     val syncWifiOnly: Boolean = true
-)
+) {
+    val isDriveConnected: Boolean
+        get() = driveAccountEmail.isNotBlank()
+
+    val isDriveLocationReady: Boolean
+        get() = driveAccountEmail.isNotBlank() && driveFolderId.isNotBlank()
+}
 
 /**
  * Process-wide reactive settings store backed by SharedPreferences.
@@ -87,6 +99,11 @@ class DriftSettingsStore private constructor(context: Context) {
         useHeavyAsrModel = prefs.getBoolean(KEY_USE_HEAVY_ASR, false),
         autoExportFolderUri = prefs.getString(KEY_AUTO_EXPORT_URI, "") ?: "",
         autoExportFolderLabel = prefs.getString(KEY_AUTO_EXPORT_LABEL, "") ?: "",
+        driveAccountEmail = prefs.getString(KEY_DRIVE_ACCOUNT_EMAIL, "") ?: "",
+        driveFolderId = prefs.getString(KEY_DRIVE_FOLDER_ID, "") ?: "",
+        driveFolderPath = prefs.getString(KEY_DRIVE_FOLDER_PATH, "") ?: "",
+        driveAutoSyncEnabled = prefs.getBoolean(KEY_DRIVE_AUTO_SYNC, true),
+        driveSyncWifiOnly = prefs.getBoolean(KEY_DRIVE_WIFI_ONLY, false),
         cloudSyncEnabled = prefs.getBoolean(KEY_CLOUD_SYNC_ENABLED, false),
         cloudSyncWebhookUrl = prefs.getString(KEY_CLOUD_WEBHOOK_URL, "") ?: "",
         cloudSyncSecret = prefs.getString(KEY_CLOUD_SECRET, "") ?: "",
@@ -111,6 +128,11 @@ class DriftSettingsStore private constructor(context: Context) {
                 .putBoolean(KEY_USE_HEAVY_ASR, next.useHeavyAsrModel)
                 .putString(KEY_AUTO_EXPORT_URI, next.autoExportFolderUri.trim())
                 .putString(KEY_AUTO_EXPORT_LABEL, next.autoExportFolderLabel.trim())
+                .putString(KEY_DRIVE_ACCOUNT_EMAIL, next.driveAccountEmail.trim())
+                .putString(KEY_DRIVE_FOLDER_ID, next.driveFolderId.trim())
+                .putString(KEY_DRIVE_FOLDER_PATH, next.driveFolderPath.trim())
+                .putBoolean(KEY_DRIVE_AUTO_SYNC, next.driveAutoSyncEnabled)
+                .putBoolean(KEY_DRIVE_WIFI_ONLY, next.driveSyncWifiOnly)
                 .putBoolean(KEY_CLOUD_SYNC_ENABLED, next.cloudSyncEnabled)
                 .putString(KEY_CLOUD_WEBHOOK_URL, next.cloudSyncWebhookUrl.trim())
                 .putString(KEY_CLOUD_SECRET, next.cloudSyncSecret.trim())
@@ -145,6 +167,11 @@ class DriftSettingsStore private constructor(context: Context) {
         private const val KEY_USE_HEAVY_ASR = "use_heavy_asr_model"
         private const val KEY_AUTO_EXPORT_URI = "auto_export_folder_uri"
         private const val KEY_AUTO_EXPORT_LABEL = "auto_export_folder_label"
+        private const val KEY_DRIVE_ACCOUNT_EMAIL = "drive_account_email"
+        private const val KEY_DRIVE_FOLDER_ID = "drive_folder_id"
+        private const val KEY_DRIVE_FOLDER_PATH = "drive_folder_path"
+        private const val KEY_DRIVE_AUTO_SYNC = "drive_auto_sync_enabled"
+        private const val KEY_DRIVE_WIFI_ONLY = "drive_sync_wifi_only"
         private const val KEY_CLOUD_SYNC_ENABLED = "cloud_sync_enabled"
         private const val KEY_CLOUD_WEBHOOK_URL = "cloud_sync_webhook_url"
         private const val KEY_CLOUD_SECRET = "cloud_sync_secret"

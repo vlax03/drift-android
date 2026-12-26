@@ -56,38 +56,53 @@ jobs:
           sha256sum -c /tmp/bundled_std.sha256
           du -sh "$DEST"
 
+      - name: Decode persistent signing keystore (if configured)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/drift-signing.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/drift-signing.jks" >> "$GITHUB_ENV"
+            echo "Using persistent signing keystore from repository secrets."
+          else
+            echo "No KEYSTORE_BASE64 secret configured; using ephemeral debug keystore."
+          fi
+
       - name: Build bundled debug APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew assembleDebug
 
-      - name: Package v0.5.3 Bundled MVP APK & checksum
+      - name: Package v0.5.4 Bundled MVP APK & checksum
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.5.3-mvp.apk
-          (cd dist && sha256sum drift-v0.5.3-mvp.apk > SHA256SUMS.txt)
-          ls -lh dist/drift-v0.5.3-mvp.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.5.4-mvp.apk
+          (cd dist && sha256sum drift-v0.5.4-mvp.apk > SHA256SUMS.txt)
+          ls -lh dist/drift-v0.5.4-mvp.apk
           cat dist/SHA256SUMS.txt
 
-      - name: Publish v0.5.3 (CSV Share + 1-Tap Google Drive + Silence Trim Fix)
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/drift-signing.jks"
+
+      - name: Publish v0.5.4 (Direct Google Drive Connect & Folder Sync)
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v0.5.3
-          name: Drift v0.5.3 (CSV Share + 1-Tap Google Drive + Silence Trim Fix)
+          tag_name: v0.5.4
+          name: Drift v0.5.4 (Direct Google Drive Connect & Folder Sync)
           prerelease: true
           body: |
             ### Direct Android App Download (APK Only)
-            **[Download `drift-v0.5.3-mvp.apk`](https://github.com/vlax03/drift-android/releases/download/v0.5.3/drift-v0.5.3-mvp.apk)** *(Android 10+ `arm64-v8a` app + bundled offline speech models only — contains no GitHub repo/source files; ignore GitHub's auto-generated `Source code (zip/tar.gz)` links below).*
+            **[Download `drift-v0.5.4-mvp.apk`](https://github.com/vlax03/drift-android/releases/download/v0.5.4/drift-v0.5.4-mvp.apk)** *(Android 10+ `arm64-v8a` app + bundled offline speech models only — contains no GitHub repo/source files; ignore GitHub's auto-generated `Source code (zip/tar.gz)` links below).*
 
-            ### What's New in `v0.5.3`
-            - **Fixed Silence Trimming Bug & Default OFF:**
-              - **Trim silence** is now **OFF by default** (including on upgrades from earlier builds) so Drift records 100% unmodified audio unless you explicitly turn it on.
-              - Fixed the root cause where toggling **Trim silence** OFF in Settings still trimmed audio during capture (`MainActivity` and `CaptureService` now share one live `DriftSettingsStore` singleton, and VAD is completely bypassed when trimming is OFF).
-            - **CSV Share & Even Roomier Mobile Toolbar:**
-              - The **Share** button on expanded recordings now exports a Google Sheets-ready `.csv` (including Summary & Action Items) directly.
-              - Removed the redundant CSV icon button, leaving **5 spacious 48dp mobile buttons** (**Edit**, **Email .txt**, **AI Prompt**, **Share CSV**, **Delete**).
-            - **Simpler, Zero-Setup Google Workspace ($0):**
-              - **1-Tap Save to Google Drive:** Directly saves Meetings CSV (opens in Google Sheets), Action Items CSV, or the full structured `.txt` Field Report using the Google account already signed into your phone — zero Apps Script or OAuth setup needed.
-              - **Auto-Export Sync Folder:** Pick a folder once via Android's native folder picker and Drift automatically updates `Drift_Meetings.csv`, `Drift_Action_Items.csv`, and `Drift_Field_Report.txt` after every recording.
-              - Optional hands-free Apps Script live sync remains tucked neatly under **Advanced: Live background Sheets sync**.
+            ### What's New in `v0.5.4`
+            - **Direct Google Drive Connect & Project Folder Sync (`$0`):**
+              - Tap **CONNECT GOOGLE DRIVE** in Settings to choose your Google account via Android's native account picker.
+              - Browse your real **Google Drive** folders (including Shared Drives), create new project folders inline (`+ NEW FOLDER`), and tap **USE THIS LOCATION**.
+              - Automatically syncs `Drift_Meetings.csv`, `Drift_Action_Items.csv`, `Drift_Field_Report.txt`, and every transcribed meeting's structured `.txt` + `.csv` directly into your chosen Google Drive folder — updating files in place with zero duplicates.
+            - **Persistent App Signing Key:** All builds from `v0.5.4` forward use a stable signing certificate so in-place APK upgrades keep your local recordings and Google Drive OAuth stays permanently paired.
           files: |
-            dist/drift-v0.5.3-mvp.apk
+            dist/drift-v0.5.4-mvp.apk
             dist/SHA256SUMS.txt

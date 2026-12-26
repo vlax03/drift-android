@@ -1,6 +1,8 @@
 package com.drift.recorder
 
 import android.Manifest
+import android.accounts.AccountManager
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -12,6 +14,7 @@ import android.os.IBinder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -68,15 +71,21 @@ import com.drift.recorder.data.RecordingEntity
 import com.drift.recorder.data.SyncStatus
 import com.drift.recorder.security.CryptoAudioStore
 import com.drift.recorder.sync.CloudSyncWorker
+import com.drift.recorder.sync.GoogleDriveApiClient
 import com.drift.recorder.sync.GoogleDriveExporter
+import com.drift.recorder.sync.GoogleDriveSyncWorker
 import com.drift.recorder.sync.LaptopBridgeServer
 import com.drift.recorder.sync.TranscriptExporter
+import com.drift.recorder.sync.awaitTask
 import com.drift.recorder.ui.CaptureScreen
 import com.drift.recorder.ui.DriftColors
+import com.drift.recorder.ui.GoogleDriveFolderPickerDialog
 import com.drift.recorder.ui.LibraryScreen
 import com.drift.recorder.ui.SettingsScreen
 import com.drift.recorder.update.AppUpdater
 import com.drift.recorder.update.ReleaseInfo
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -91,6 +100,16 @@ private data class PendingTranscribePrompt(
     val conditions: DeviceConditions
 )
 
+private enum class PendingDriveAction {
+    PICK_FOLDER,
+    SYNC_NOW
+}
+
+private data class DrivePickerSession(
+    val accountEmail: String,
+    val accessToken: String
+)
+
 class MainActivity : ComponentActivity() {
 
     private var captureService: CaptureService? = null
@@ -99,6 +118,13 @@ class MainActivity : ComponentActivity() {
     private var pendingStartCapture = false
     private val serviceState = MutableStateFlow(CaptureState())
     private val autoExportStatusFlow = MutableStateFlow<String?>(null)
+
+    private val driveSyncBusyFlow = MutableStateFlow(false)
+    private val driveStatusFlow = MutableStateFlow<String?>(null)
+    private val driveNeedsOAuthSetupHintFlow = MutableStateFlow(false)
+    private val drivePickerSessionFlow = MutableStateFlow<DrivePickerSession?>(null)
+    private var pendingDriveEmail: String? = null
+    private var pendingDriveAction: PendingDriveAction = PendingDriveAction.PICK_FOLDER
 
     private lateinit var db: DriftDatabase
     private lateinit var settingsStore: DriftSettingsStore
@@ -167,6 +193,193 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val googleAccountPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != Activity.RESULT_OK) {
+            driveSyncBusyFlow.value = false
+            return@registerForActivityResult
+        }
+        val pickedEmail = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)?.trim()
+        if (pickedEmail.isNullOrBlank()) {
+            driveSyncBusyFlow.value = false
+            driveStatusFlow.value = "No Google account selected"
+            return@registerForActivityResult
+        }
+        authorizeGoogleDrive(pickedEmail, PendingDriveAction.PICK_FOLDER)
+    }
+
+    private val googleDriveAuthLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        if (result.resultCode != Activity.RESULT_OK) {
+            driveSyncBusyFlow.value = false
+            driveStatusFlow.value = "Google Drive permission was not granted"
+            return@registerForActivityResult
+        }
+        runCatching {
+            val authResult = Identity.getAuthorizationClient(this)
+                .getAuthorizationResultFromIntent(result.data)
+            val token = authResult.accessToken
+            if (token.isNullOrBlank()) {
+                driveSyncBusyFlow.value = false
+                driveStatusFlow.value = "Google Drive did not return an access token"
+            } else {
+                onDriveAuthorized(token, pendingDriveEmail, pendingDriveAction)
+            }
+        }.onFailure { err ->
+            handleDriveAuthError(err)
+        }
+    }
+
+    private fun launchGoogleAccountPicker() {
+        driveStatusFlow.value = null
+        driveNeedsOAuthSetupHintFlow.value = false
+        runCatching {
+            val intent = AccountManager.newChooseAccountIntent(
+                null,
+                null,
+                arrayOf("com.google"),
+                null,
+                null,
+                null,
+                null
+            )
+            googleAccountPickerLauncher.launch(intent)
+        }.onFailure {
+            // Fallback directly to Play Services account/consent sheet if OS picker unavailable
+            authorizeGoogleDrive(null, PendingDriveAction.PICK_FOLDER)
+        }
+    }
+
+    private fun authorizeGoogleDrive(email: String?, action: PendingDriveAction) {
+        pendingDriveEmail = email
+        pendingDriveAction = action
+        driveSyncBusyFlow.value = true
+        driveNeedsOAuthSetupHintFlow.value = false
+        driveStatusFlow.value = if (action == PendingDriveAction.SYNC_NOW) {
+            "Connecting to Google Drive..."
+        } else {
+            "Authorizing ${email ?: "Google account"}..."
+        }
+
+        lifecycleScope.launch {
+            runCatching {
+                val request = GoogleDriveApiClient.buildAuthRequest(email)
+                val authResult = Identity.getAuthorizationClient(this@MainActivity)
+                    .authorize(request)
+                    .awaitTask()
+                if (authResult.hasResolution() && authResult.pendingIntent != null) {
+                    val req = IntentSenderRequest.Builder(authResult.pendingIntent!!.intentSender).build()
+                    googleDriveAuthLauncher.launch(req)
+                } else {
+                    val token = authResult.accessToken
+                    if (token.isNullOrBlank()) {
+                        driveSyncBusyFlow.value = false
+                        driveStatusFlow.value = "Could not obtain Google Drive access token"
+                    } else {
+                        onDriveAuthorized(token, email, action)
+                    }
+                }
+            }.onFailure { err ->
+                handleDriveAuthError(err)
+            }
+        }
+    }
+
+    private fun onDriveAuthorized(
+        accessToken: String,
+        knownEmail: String?,
+        action: PendingDriveAction
+    ) {
+        lifecycleScope.launch {
+            runCatching {
+                val resolvedEmail = knownEmail?.takeIf { it.isNotBlank() }
+                    ?: GoogleDriveApiClient.fetchAccountInfo(accessToken).email.ifBlank { "Google Account" }
+                val previousEmail = settingsStore.current.driveAccountEmail
+                val switchedAccount = previousEmail.isNotBlank() &&
+                    !previousEmail.equals(resolvedEmail, ignoreCase = true)
+
+                settingsStore.update {
+                    it.copy(
+                        driveAccountEmail = resolvedEmail,
+                        driveFolderId = if (switchedAccount) "" else it.driveFolderId,
+                        driveFolderPath = if (switchedAccount) "" else it.driveFolderPath
+                    )
+                }
+
+                when (action) {
+                    PendingDriveAction.PICK_FOLDER -> {
+                        driveSyncBusyFlow.value = false
+                        driveStatusFlow.value = "Choose a Google Drive folder for synced files"
+                        drivePickerSessionFlow.value = DrivePickerSession(
+                            accountEmail = resolvedEmail,
+                            accessToken = accessToken
+                        )
+                    }
+
+                    PendingDriveAction.SYNC_NOW -> {
+                        val current = settingsStore.current
+                        if (current.driveFolderId.isBlank()) {
+                            driveSyncBusyFlow.value = false
+                            drivePickerSessionFlow.value = DrivePickerSession(
+                                accountEmail = resolvedEmail,
+                                accessToken = accessToken
+                            )
+                        } else {
+                            syncToDriveWithToken(
+                                accessToken = accessToken,
+                                folderId = current.driveFolderId,
+                                folderPath = current.driveFolderPath
+                            )
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                handleDriveAuthError(err)
+            }
+        }
+    }
+
+    private fun syncToDriveWithToken(
+        accessToken: String,
+        folderId: String,
+        folderPath: String
+    ) {
+        driveSyncBusyFlow.value = true
+        driveStatusFlow.value = "Syncing meetings to ${folderPath.ifBlank { GoogleDriveApiClient.ROOT_FOLDER_NAME }}..."
+        lifecycleScope.launch {
+            val report = GoogleDriveApiClient.syncAllToDriveFolder(
+                context = this@MainActivity,
+                accessToken = accessToken,
+                folderId = folderId,
+                folderPath = folderPath
+            )
+            driveSyncBusyFlow.value = false
+            driveStatusFlow.value = if (report.ok) "✓ ${report.message}" else "✗ ${report.message}"
+        }
+    }
+
+    private fun handleDriveAuthError(err: Throwable) {
+        driveSyncBusyFlow.value = false
+        val apiEx = err as? ApiException
+        val code = apiEx?.statusCode
+        val rawMsg = err.message.orEmpty()
+        val isConfigError = code == 10 || code == 8 ||
+            rawMsg.contains("DEVELOPER_ERROR", ignoreCase = true) ||
+            rawMsg.contains("10:") ||
+            rawMsg.contains("not configured", ignoreCase = true)
+
+        if (isConfigError) {
+            driveNeedsOAuthSetupHintFlow.value = true
+            driveStatusFlow.value = "Google Drive OAuth client needs one-time setup for this APK (see steps below)."
+        } else if (code == 16) {
+            driveStatusFlow.value = "Google Drive connection cancelled"
+        } else {
+            driveStatusFlow.value = "Google Drive error${if (code != null) " ($code)" else ""}: ${rawMsg.ifBlank { "check internet connection" }}"
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -214,6 +427,10 @@ class MainActivity : ComponentActivity() {
         val settings by settingsStore.settings.collectAsState()
         val laptopBridgeState by laptopBridge.state.collectAsState()
         val autoExportStatus by autoExportStatusFlow.collectAsState()
+        val driveSyncBusy by driveSyncBusyFlow.collectAsState()
+        val driveStatusMessage by driveStatusFlow.collectAsState()
+        val driveNeedsOAuthSetupHint by driveNeedsOAuthSetupHintFlow.collectAsState()
+        val drivePickerSession by drivePickerSessionFlow.collectAsState()
 
         val pendingChargeCount by db.dao().observePendingCount().collectAsState(initial = 0)
         val pendingSyncCount by db.dao().observePendingSyncCount().collectAsState(initial = 0)
@@ -285,6 +502,9 @@ class MainActivity : ComponentActivity() {
             lifecycleScope.launch(Dispatchers.IO) {
                 db.dao().updateSyncStatus(recordingId, SyncStatus.PENDING_SYNC, null)
                 val current = settingsStore.current
+                if (current.driveAutoSyncEnabled && current.isDriveLocationReady) {
+                    GoogleDriveSyncWorker.schedule(this@MainActivity, current)
+                }
                 if (current.cloudSyncEnabled && CloudSyncWorker.isValidWebhookUrl(current.cloudSyncWebhookUrl)) {
                     CloudSyncWorker.schedule(this@MainActivity, current)
                 }
@@ -306,6 +526,9 @@ class MainActivity : ComponentActivity() {
                 }
                 db.dao().updateSyncStatus(rec.id, SyncStatus.PENDING_SYNC, null)
                 val current = settingsStore.current
+                if (current.driveAutoSyncEnabled && current.isDriveLocationReady) {
+                    GoogleDriveSyncWorker.schedule(this@MainActivity, current)
+                }
                 if (current.cloudSyncEnabled && CloudSyncWorker.isValidWebhookUrl(current.cloudSyncWebhookUrl)) {
                     CloudSyncWorker.schedule(this@MainActivity, current)
                 }
@@ -319,6 +542,9 @@ class MainActivity : ComponentActivity() {
             settingsStore.update(transform)
             val updated = settingsStore.current
             CloudSyncWorker.schedule(this@MainActivity, updated)
+            if (updated.driveAutoSyncEnabled && updated.isDriveLocationReady) {
+                GoogleDriveSyncWorker.schedule(this@MainActivity, updated)
+            }
             if (updated.autoTranscribeAfterCapture && pendingChargeCount > 0) {
                 ChargingTranscriptionWorker.scheduleQueue(this@MainActivity, updated, replaceExisting = true)
             }
@@ -348,6 +574,33 @@ class MainActivity : ComponentActivity() {
                     ChargingTranscriptionWorker.runNow(this@MainActivity)
                 }
             }
+        }
+
+        drivePickerSession?.let { session ->
+            GoogleDriveFolderPickerDialog(
+                accountEmail = session.accountEmail,
+                accessToken = session.accessToken,
+                onDismiss = {
+                    drivePickerSessionFlow.value = null
+                    if (settings.driveFolderId.isBlank()) {
+                        driveStatusFlow.value = "Account connected — tap Choose to pick a Drive folder"
+                    }
+                },
+                onFolderSelected = { folderId, folderPath ->
+                    drivePickerSessionFlow.value = null
+                    settingsStore.update {
+                        it.copy(
+                            driveFolderId = folderId,
+                            driveFolderPath = folderPath
+                        )
+                    }
+                    syncToDriveWithToken(
+                        accessToken = session.accessToken,
+                        folderId = folderId,
+                        folderPath = folderPath
+                    )
+                }
+            )
         }
 
         transcribePrompt?.let { prompt ->
@@ -634,6 +887,9 @@ class MainActivity : ComponentActivity() {
                         pendingSyncCount = pendingSyncCount,
                         totalBytesFreed = totalBytesFreed,
                         laptopBridge = laptopBridgeState,
+                        driveSyncBusy = driveSyncBusy,
+                        driveStatusMessage = driveStatusMessage,
+                        driveNeedsOAuthSetupHint = driveNeedsOAuthSetupHint,
                         autoExportStatus = autoExportStatus,
                         onUpdateSettings = ::applySettingsUpdate,
                         onTranscribeNow = {
@@ -641,6 +897,36 @@ class MainActivity : ComponentActivity() {
                         },
                         onSyncNow = {
                             CloudSyncWorker.syncNow(this@MainActivity, settingsStore.current)
+                        },
+                        onConnectGoogleDrive = {
+                            launchGoogleAccountPicker()
+                        },
+                        onChooseDriveFolder = {
+                            val email = settingsStore.current.driveAccountEmail.takeIf { it.isNotBlank() }
+                            if (email == null) {
+                                launchGoogleAccountPicker()
+                            } else {
+                                authorizeGoogleDrive(email, PendingDriveAction.PICK_FOLDER)
+                            }
+                        },
+                        onSyncGoogleDriveNow = {
+                            val current = settingsStore.current
+                            if (current.driveAccountEmail.isBlank()) {
+                                launchGoogleAccountPicker()
+                            } else {
+                                authorizeGoogleDrive(current.driveAccountEmail, PendingDriveAction.SYNC_NOW)
+                            }
+                        },
+                        onDisconnectGoogleDrive = {
+                            settingsStore.update {
+                                it.copy(
+                                    driveAccountEmail = "",
+                                    driveFolderId = "",
+                                    driveFolderPath = ""
+                                )
+                            }
+                            driveStatusFlow.value = "Disconnected from Google Drive"
+                            driveNeedsOAuthSetupHintFlow.value = false
                         },
                         onSaveMeetingsToDrive = {
                             uiScope.launch {

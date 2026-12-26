@@ -1,0 +1,434 @@
+package com.drift.recorder.sync
+
+import android.accounts.Account
+import android.content.Context
+import android.content.pm.PackageManager
+import com.drift.recorder.data.DriftDatabase
+import com.drift.recorder.data.InputValidator
+import com.drift.recorder.data.SyncStatus
+import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.Scope
+import com.google.android.gms.tasks.Task
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+internal suspend fun <T> Task<T>.awaitTask(): T = suspendCancellableCoroutine { cont ->
+    addOnSuccessListener { result ->
+        if (cont.isActive) cont.resume(result)
+    }
+    addOnFailureListener { err ->
+        if (cont.isActive) cont.resumeWithException(err)
+    }
+    addOnCanceledListener {
+        if (cont.isActive) cont.cancel()
+    }
+}
+
+data class DriveFolderItem(
+    val id: String,
+    val name: String,
+    val isSharedDrive: Boolean = false
+)
+
+data class DriveAccountInfo(
+    val email: String,
+    val displayName: String
+)
+
+data class DriveSyncReport(
+    val ok: Boolean,
+    val uploadedCount: Int = 0,
+    val message: String,
+    val needsReauth: Boolean = false
+)
+
+/**
+ * Lightweight, zero-SDK-bloat Google Drive REST API v3 client using Google Play Services
+ * [Identity.getAuthorizationClient] for native Android account authorization and background
+ * token acquisition.
+ */
+object GoogleDriveApiClient {
+
+    /**
+     * Full Drive scope lets the user browse any existing folder/project in their Google Drive,
+     * create new project folders, and upsert synced files directly inside that location.
+     */
+    const val DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
+    const val ROOT_FOLDER_ID = "root"
+    const val ROOT_FOLDER_NAME = "My Drive"
+
+    private const val FOLDER_MIME = "application/vnd.google-apps.folder"
+    private const val API_BASE = "https://www.googleapis.com/drive/v3"
+    private const val UPLOAD_BASE = "https://www.googleapis.com/upload/drive/v3"
+    private const val CONNECT_TIMEOUT_MS = 15_000
+    private const val READ_TIMEOUT_MS = 30_000
+
+    fun buildAuthRequest(accountEmail: String?): AuthorizationRequest {
+        val builder = AuthorizationRequest.builder()
+            .setRequestedScopes(listOf(Scope(DRIVE_SCOPE)))
+        if (!accountEmail.isNullOrBlank()) {
+            builder.setAccount(Account(accountEmail.trim(), "com.google"))
+        }
+        return builder.build()
+    }
+
+    /**
+     * Attempts to acquire a fresh OAuth access token silently (safe for background workers).
+     * Returns `null` if Google requires interactive user consent/re-authentication.
+     */
+    suspend fun getSilentAccessToken(context: Context, accountEmail: String): String? {
+        if (accountEmail.isBlank()) return null
+        return runCatching {
+            val result = Identity.getAuthorizationClient(context)
+                .authorize(buildAuthRequest(accountEmail))
+                .awaitTask()
+            if (result.hasResolution()) null else result.accessToken?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    /**
+     * Reads the running APK's signing certificate SHA-1 fingerprint (AA:BB:CC:...) so users
+     * setting up their own free Google Cloud OAuth Client can copy it in one tap.
+     */
+    @Suppress("DEPRECATION")
+    fun getAppSigningSha1(context: Context): String = runCatching {
+        val pkgInfo = context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.GET_SIGNING_CERTIFICATES
+        )
+        val sig = pkgInfo.signingInfo?.apkContentsSigners?.firstOrNull()
+            ?: pkgInfo.signingInfo?.signingCertificateHistory?.firstOrNull()
+            ?: return@runCatching "Unavailable"
+        val digest = MessageDigest.getInstance("SHA-1").digest(sig.toByteArray())
+        digest.joinToString(":") { "%02X".format(it) }
+    }.getOrDefault("Unavailable")
+
+    suspend fun fetchAccountInfo(accessToken: String): DriveAccountInfo = withContext(Dispatchers.IO) {
+        val url = "$API_BASE/about?fields=user(emailAddress,displayName)"
+        val resp = executeJsonGet(url, accessToken)
+        val user = resp.optJSONObject("user") ?: JSONObject()
+        DriveAccountInfo(
+            email = user.optString("emailAddress", ""),
+            displayName = user.optString("displayName", "")
+        )
+    }
+
+    /**
+     * Lists non-trashed subfolders inside [parentId]. When [parentId] is `"root"`, also appends
+     * any Shared Drives available to the account (for Google Workspace users).
+     */
+    suspend fun listFolders(
+        accessToken: String,
+        parentId: String = ROOT_FOLDER_ID
+    ): List<DriveFolderItem> = withContext(Dispatchers.IO) {
+        val escapedParent = escapeDriveQueryLiteral(parentId)
+        val query = "'$escapedParent' in parents and mimeType = '$FOLDER_MIME' and trashed = false"
+        val encodedQ = URLEncoder.encode(query, "UTF-8")
+        val url = "$API_BASE/files?q=$encodedQ&fields=files(id,name)&orderBy=name&pageSize=100" +
+            "&supportsAllDrives=true&includeItemsFromAllDrives=true"
+
+        val resp = executeJsonGet(url, accessToken)
+        val filesArr = resp.optJSONArray("files") ?: JSONArray()
+        val folders = ArrayList<DriveFolderItem>(filesArr.length())
+        for (i in 0 until filesArr.length()) {
+            val obj = filesArr.optJSONObject(i) ?: continue
+            val id = obj.optString("id", "")
+            val name = obj.optString("name", "")
+            if (id.isNotBlank() && name.isNotBlank()) {
+                folders += DriveFolderItem(id = id, name = name, isSharedDrive = false)
+            }
+        }
+
+        if (parentId == ROOT_FOLDER_ID) {
+            runCatching {
+                val drivesResp = executeJsonGet("$API_BASE/drives?pageSize=50&fields=drives(id,name)", accessToken)
+                val drivesArr = drivesResp.optJSONArray("drives") ?: JSONArray()
+                for (i in 0 until drivesArr.length()) {
+                    val obj = drivesArr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id", "")
+                    val name = obj.optString("name", "")
+                    if (id.isNotBlank() && name.isNotBlank()) {
+                        folders += DriveFolderItem(id = id, name = name, isSharedDrive = true)
+                    }
+                }
+            }
+        }
+        folders
+    }
+
+    suspend fun createFolder(
+        accessToken: String,
+        name: String,
+        parentId: String = ROOT_FOLDER_ID
+    ): DriveFolderItem = withContext(Dispatchers.IO) {
+        val cleanName = name.trim().ifBlank { "Drift Recordings" }
+        val meta = JSONObject().apply {
+            put("name", cleanName)
+            put("mimeType", FOLDER_MIME)
+            put("parents", JSONArray().put(parentId))
+        }
+        val url = "$API_BASE/files?fields=id,name&supportsAllDrives=true"
+        val conn = openConnection(url, "POST", accessToken)
+        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+        conn.doOutput = true
+        conn.outputStream.use { it.write(meta.toString().toByteArray(Charsets.UTF_8)) }
+
+        val json = readJsonResponse(conn)
+        DriveFolderItem(
+            id = json.getString("id"),
+            name = json.optString("name", cleanName)
+        )
+    }
+
+    /**
+     * Finds a file by exact name inside [folderId] and updates it in place, or creates it if new.
+     * Prevents duplicate files on repeated syncs.
+     */
+    suspend fun upsertFile(
+        accessToken: String,
+        folderId: String,
+        fileName: String,
+        mimeType: String,
+        contentBytes: ByteArray
+    ): String = withContext(Dispatchers.IO) {
+        val existingId = findFileIdInFolder(accessToken, folderId, fileName)
+        val boundary = "drift_multipart_${System.currentTimeMillis()}"
+        val metadata = JSONObject().apply {
+            put("name", fileName)
+            if (existingId == null) {
+                put("parents", JSONArray().put(folderId))
+            }
+        }
+        val body = buildMultipartBody(
+            metadataJson = metadata.toString(),
+            mimeType = mimeType,
+            contentBytes = contentBytes,
+            boundary = boundary
+        )
+
+        val (url, method, overridePatch) = if (existingId != null) {
+            Triple(
+                "$UPLOAD_BASE/files/$existingId?uploadType=multipart&fields=id&supportsAllDrives=true",
+                "POST",
+                true
+            )
+        } else {
+            Triple(
+                "$UPLOAD_BASE/files?uploadType=multipart&fields=id&supportsAllDrives=true",
+                "POST",
+                false
+            )
+        }
+
+        val conn = openConnection(url, method, accessToken)
+        if (overridePatch) {
+            conn.setRequestProperty("X-HTTP-Method-Override", "PATCH")
+        }
+        conn.setRequestProperty("Content-Type", "multipart/related; boundary=$boundary")
+        conn.doOutput = true
+        conn.outputStream.use { it.write(body) }
+
+        val json = readJsonResponse(conn)
+        json.optString("id", existingId ?: "")
+    }
+
+    /**
+     * Syncs Drift's master tables (`Drift_Meetings.csv`, `Drift_Action_Items.csv`,
+     * `Drift_Field_Report.txt`) plus each transcribed recording's structured `.txt` and rich `.csv`
+     * directly into the user's selected Google Drive folder.
+     */
+    suspend fun syncAllToDriveFolder(
+        context: Context,
+        accessToken: String,
+        folderId: String,
+        folderPath: String
+    ): DriveSyncReport = withContext(Dispatchers.IO) {
+        if (folderId.isBlank()) {
+            return@withContext DriveSyncReport(
+                ok = false,
+                message = "Select a Google Drive folder first"
+            )
+        }
+        runCatching {
+            val dao = DriftDatabase.get(context).dao()
+            val recs = dao.getAllRecordingsOnce()
+            val sumsById = dao.getAllSummariesOnce().associateBy { it.recordingId }
+            val allActs = dao.getAllActionItemsOnce()
+            val actsByRec = allActs.groupBy { it.recordingId }
+            val segsByRec = recs.associate { it.id to dao.getSegmentsOnce(it.id) }
+
+            var uploaded = 0
+
+            // 1. Master Google Sheets-ready CSVs + combined structured field dossier
+            val meetingsCsv = TranscriptExporter.formatMeetingsSummaryCsv(recs, sumsById, actsByRec)
+            upsertFile(
+                accessToken = accessToken,
+                folderId = folderId,
+                fileName = "Drift_Meetings.csv",
+                mimeType = "text/csv",
+                contentBytes = meetingsCsv.toByteArray(Charsets.UTF_8)
+            )
+            uploaded++
+
+            val actionsCsv = TranscriptExporter.formatActionItemsCsv(recs.associateBy { it.id }, allActs)
+            upsertFile(
+                accessToken = accessToken,
+                folderId = folderId,
+                fileName = "Drift_Action_Items.csv",
+                mimeType = "text/csv",
+                contentBytes = actionsCsv.toByteArray(Charsets.UTF_8)
+            )
+            uploaded++
+
+            val masterTxt = TranscriptExporter.formatBatchStructuredTxt(recs, sumsById, actsByRec, segsByRec)
+            upsertFile(
+                accessToken = accessToken,
+                folderId = folderId,
+                fileName = "Drift_Field_Report.txt",
+                mimeType = "text/plain",
+                contentBytes = masterTxt.toByteArray(Charsets.UTF_8)
+            )
+            uploaded++
+
+            // 2. Per-meeting structured .txt & rich .csv files in the chosen Drive location
+            val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            for (rec in recs) {
+                val segs = segsByRec[rec.id].orEmpty()
+                if (segs.isEmpty()) continue
+                val sum = sumsById[rec.id]
+                val acts = actsByRec[rec.id].orEmpty()
+                val baseName = buildMeetingFileBaseName(dateFmt.format(Date(rec.createdAtMs)), rec.title)
+
+                val singleTxt = TranscriptExporter.formatStructuredTxt(rec, segs, sum, acts)
+                upsertFile(
+                    accessToken = accessToken,
+                    folderId = folderId,
+                    fileName = "$baseName.txt",
+                    mimeType = "text/plain",
+                    contentBytes = singleTxt.toByteArray(Charsets.UTF_8)
+                )
+                uploaded++
+
+                val singleCsv = if (sum != null || acts.isNotEmpty()) {
+                    TranscriptExporter.formatRichMeetingCsv(rec, segs, sum, acts)
+                } else {
+                    TranscriptExporter.formatAsCsv(rec, segs)
+                }
+                upsertFile(
+                    accessToken = accessToken,
+                    folderId = folderId,
+                    fileName = "$baseName.csv",
+                    mimeType = "text/csv",
+                    contentBytes = singleCsv.toByteArray(Charsets.UTF_8)
+                )
+                uploaded++
+
+                dao.updateSyncStatus(rec.id, SyncStatus.SYNCED, null)
+            }
+
+            val label = folderPath.ifBlank { ROOT_FOLDER_NAME }
+            DriveSyncReport(
+                ok = true,
+                uploadedCount = uploaded,
+                message = "Synced ${recs.size} meeting${if (recs.size == 1) "" else "s"} ($uploaded files) to $label"
+            )
+        }.getOrElse { err ->
+            val msg = err.message ?: "Google Drive sync failed"
+            val isAuth = msg.contains("401") || msg.contains("UNAUTHENTICATED", ignoreCase = true)
+            DriveSyncReport(
+                ok = false,
+                message = if (isAuth) "Google session expired — tap Connect to re-authorize" else msg,
+                needsReauth = isAuth
+            )
+        }
+    }
+
+    private fun findFileIdInFolder(
+        accessToken: String,
+        folderId: String,
+        fileName: String
+    ): String? {
+        val escapedFolder = escapeDriveQueryLiteral(folderId)
+        val escapedName = escapeDriveQueryLiteral(fileName)
+        val query = "'$escapedFolder' in parents and name = '$escapedName' and trashed = false"
+        val encodedQ = URLEncoder.encode(query, "UTF-8")
+        val url = "$API_BASE/files?q=$encodedQ&fields=files(id)&pageSize=1" +
+            "&supportsAllDrives=true&includeItemsFromAllDrives=true"
+        val json = executeJsonGet(url, accessToken)
+        val arr = json.optJSONArray("files") ?: return null
+        if (arr.length() == 0) return null
+        return arr.optJSONObject(0)?.optString("id")?.takeIf { it.isNotBlank() }
+    }
+
+    private fun executeJsonGet(url: String, accessToken: String): JSONObject {
+        val conn = openConnection(url, "GET", accessToken)
+        return readJsonResponse(conn)
+    }
+
+    private fun openConnection(url: String, method: String, accessToken: String): HttpURLConnection =
+        (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = READ_TIMEOUT_MS
+            setRequestProperty("Authorization", "Bearer $accessToken")
+            setRequestProperty("Accept", "application/json")
+        }
+
+    private fun readJsonResponse(conn: HttpURLConnection): JSONObject {
+        return try {
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            if (code !in 200..299) {
+                val apiMsg = runCatching {
+                    JSONObject(text).optJSONObject("error")?.optString("message").orEmpty()
+                }.getOrDefault("")
+                throw IllegalStateException("Drive HTTP $code${if (apiMsg.isNotBlank()) ": $apiMsg" else ""}")
+            }
+            if (text.isBlank()) JSONObject() else JSONObject(text)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    internal fun escapeDriveQueryLiteral(value: String): String =
+        value.replace("\\", "\\\\").replace("'", "\\'")
+
+    internal fun buildMeetingFileBaseName(dateSlug: String, title: String): String {
+        val safeTitle = InputValidator.safeExportFilename(title).take(48)
+        return "${dateSlug}_$safeTitle"
+    }
+
+    internal fun buildMultipartBody(
+        metadataJson: String,
+        mimeType: String,
+        contentBytes: ByteArray,
+        boundary: String
+    ): ByteArray {
+        val out = ByteArrayOutputStream()
+        val crlf = "\r\n"
+        out.write("--$boundary$crlf".toByteArray(Charsets.UTF_8))
+        out.write("Content-Type: application/json; charset=UTF-8$crlf$crlf".toByteArray(Charsets.UTF_8))
+        out.write(metadataJson.toByteArray(Charsets.UTF_8))
+        out.write(crlf.toByteArray(Charsets.UTF_8))
+        out.write("--$boundary$crlf".toByteArray(Charsets.UTF_8))
+        out.write("Content-Type: $mimeType$crlf$crlf".toByteArray(Charsets.UTF_8))
+        out.write(contentBytes)
+        out.write("$crlf--$boundary--$crlf".toByteArray(Charsets.UTF_8))
+        return out.toByteArray()
+    }
+}

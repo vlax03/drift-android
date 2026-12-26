@@ -24,19 +24,20 @@ android {
         applicationId = "com.drift.recorder" // Lock permanently before v1.0.0 release
         minSdk = 29
         targetSdk = 35
-        versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 503
-        versionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.5.3"
+        versionCode = System.getenv("VERSION_CODE")?.toIntOrNull() ?: 504
+        versionName = System.getenv("VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.5.4"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
+    val releaseKeystorePath = signingProp("KEYSTORE_PATH", "storeFile")
+
     signingConfigs {
         create("release") {
-            val path = signingProp("KEYSTORE_PATH", "storeFile")
-            if (path != null) {
-                storeFile = file(path)
+            if (releaseKeystorePath != null) {
+                storeFile = file(releaseKeystorePath)
                 storePassword = signingProp("KEYSTORE_PASSWORD", "storePassword")
                 keyAlias = signingProp("KEY_ALIAS", "keyAlias")
                 keyPassword = signingProp("KEY_PASSWORD", "keyPassword")
@@ -45,6 +46,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            if (releaseKeystorePath != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -84,6 +90,9 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
+
+    // Native Google Account & Google Drive OAuth authorization
+    implementation("com.google.android.gms:play-services-auth:21.3.0")
 
     // Charging-triggered background transcription queue
     implementation("androidx.work:work-runtime-ktx:2.10.1")
