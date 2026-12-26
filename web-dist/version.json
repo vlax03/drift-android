@@ -1,7 +1,7 @@
 {
-  "versionCode": 504,
-  "versionName": "0.5.4",
-  "apkUrl": "https://github.com/vlax03/drift-android/releases/download/v0.5.4/drift-v0.5.4-mvp.apk",
-  "sha256": "8b1296dcffe71d49a021ec8bd04b6d5b50d1d37bd2bcaec8b694a7a5fb3c3eae",
-  "notes": "Direct Google Drive Connect (account picker + Drive project folder browser + automatic file sync) and persistent signing key."
+  "versionCode": 505,
+  "versionName": "0.5.5",
+  "apkUrl": "https://github.com/vlax03/drift-android/releases/download/v0.5.5/drift-v0.5.5-mvp.apk",
+  "sha256": "0863928a7b4255dd883b7e4929f71451c43d8110edf3aad5b9d0606c1808c130",
+  "notes": "Public-ready, privacy-first Google Drive sync using non-sensitive drive.file scope (each user connects their own Google Drive)."
 }
