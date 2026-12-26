@@ -1,7 +1,7 @@
 {
-  "versionCode": 505,
-  "versionName": "0.5.5",
-  "apkUrl": "https://github.com/vlax03/drift-android/releases/download/v0.5.5/drift-v0.5.5-mvp.apk",
-  "sha256": "0863928a7b4255dd883b7e4929f71451c43d8110edf3aad5b9d0606c1808c130",
-  "notes": "Public-ready, privacy-first Google Drive sync using non-sensitive drive.file scope (each user connects their own Google Drive)."
+  "versionCode": 506,
+  "versionName": "0.5.6",
+  "apkUrl": "https://github.com/vlax03/drift-android/releases/download/v0.5.6/drift-v0.5.6-mvp.apk",
+  "sha256": "e09007424d13d8cca541e1f65dfe4fbb4e1e4b16a1df5a1fda85c1bee0d75ecd",
+  "notes": "Fixed Google Drive OAuth result/error handling so real Play Services errors and SHA-1 setup diagnostics are surfaced clearly."
 }
