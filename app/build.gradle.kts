@@ -95,7 +95,7 @@ dependencies {
     implementation("com.google.crypto.tink:tink-android:1.16.0")
 
     // Local Searchable Database
-    val roomVersion = "2.7.1"
+    val roomVersion = "2.8.5"
     implementation("androidx.room:room-runtime:$roomVersion")
     implementation("androidx.room:room-ktx:$roomVersion")
     ksp("androidx.room:room-compiler:$roomVersion")
