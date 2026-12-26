@@ -74,7 +74,8 @@ jobs:
           name: Drift v0.5.1 (Email Structured .TXT + Local Summarizer & Workspace Hub)
           prerelease: true
           body: |
-            Minimalist **V5.1 MVP (`v0.5.1`)** for Android 10+ (`arm64-v8a`), English-only & 100% offline out of the box with bundled Standard models.
+            ### Direct Android App Download (APK Only)
+            **[Download `drift-v0.5.1-mvp.apk`](https://github.com/vlax03/drift-android/releases/download/v0.5.1/drift-v0.5.1-mvp.apk)** *(Android 10+ `arm64-v8a` app + bundled offline speech models only — contains no GitHub repo/source files; ignore GitHub's auto-generated `Source code (zip/tar.gz)` links below).*
 
             ### What's New in `v0.5.1`
             - **Send via Email with Structured `.txt` Attachment:**
