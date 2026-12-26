@@ -551,9 +551,6 @@ class MainActivity : ComponentActivity() {
                         onShareText = { rec, segs, sum, acts ->
                             TranscriptExporter.shareText(this@MainActivity, rec, segs, sum, acts)
                         },
-                        onShareSummaryMarkdown = { rec, sum, acts ->
-                            TranscriptExporter.shareSummaryMarkdown(this@MainActivity, rec, sum, acts)
-                        },
                         onShareAiPromptPack = { rec, segs, sum, acts ->
                             TranscriptExporter.shareAiPromptPack(this@MainActivity, rec, segs, sum, acts)
                         },
