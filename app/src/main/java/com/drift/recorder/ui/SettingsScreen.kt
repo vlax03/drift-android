@@ -579,7 +579,7 @@ fun SettingsScreen(
                     )
                 }
 
-                // Helpful 1-tap SHA-1 card shown automatically if Google OAuth client isn't registered yet
+                // Publisher/developer OAuth registration details (only shown if OAuth client isn't live yet)
                 AnimatedVisibility(visible = driveNeedsOAuthSetupHint) {
                     Surface(
                         color = DriftColors.CanvasWhite,
@@ -592,23 +592,23 @@ fun SettingsScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
-                                text = "ONE-TIME FREE GOOGLE CLOUD SETUP ($0)",
+                                text = "APP PUBLISHER GOOGLE OAUTH SETUP ($0)",
                                 color = DriftColors.BlueInk,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
                                 letterSpacing = 0.8.sp
                             )
                             Text(
-                                text = "Google requires one free Android OAuth Client in console.cloud.google.com (no billing):\n" +
+                                text = "Set up once by the app publisher in console.cloud.google.com (no billing; works for all public users):\n" +
                                     "1. Enable Google Drive API.\n" +
-                                    "2. OAuth Consent Screen → External → add your email under Test users.\n" +
+                                    "2. OAuth Consent Screen → External → add non-sensitive scope drive.file → Publish to Production.\n" +
                                     "3. Clients → Create Android Client with package & SHA-1 below:",
                                 color = DriftColors.InkBlack.copy(alpha = 0.82f),
                                 fontSize = 11.sp,
                                 lineHeight = 16.sp
                             )
                             Text(
-                                text = "Package: ${context.packageName}\nSHA-1: $appSha1",
+                                text = "Package: ${context.packageName}\nScope:   ${GoogleDriveApiClient.DRIVE_SCOPE}\nSHA-1:   $appSha1",
                                 color = DriftColors.InkBlack,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 10.sp,

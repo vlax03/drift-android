@@ -814,6 +814,10 @@ class DriftSmokeTest {
 
     @Test
     fun googleDriveApiClientFormattingAndWorkerConstraintsWorkCorrectly() {
+        assertEquals(
+            "https://www.googleapis.com/auth/drive.file",
+            com.drift.recorder.sync.GoogleDriveApiClient.DRIVE_SCOPE
+        )
         val disconnected = DriftSettings()
         assertFalse(disconnected.isDriveConnected)
         assertFalse(disconnected.isDriveLocationReady)
