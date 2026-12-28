@@ -134,7 +134,7 @@ fun GoogleDriveFolderPickerDialog(
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "Select Drive Project Location",
+                    text = "Choose Google Drive Folder",
                     color = DriftColors.InkBlack,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
@@ -214,7 +214,7 @@ fun GoogleDriveFolderPickerDialog(
                         OutlinedTextField(
                             value = newFolderName,
                             onValueChange = { if (it.length <= 64) newFolderName = it },
-                            placeholder = { Text("New project folder name", fontSize = 12.sp) },
+                            placeholder = { Text("New folder name", fontSize = 12.sp) },
                             singleLine = true,
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedBorderColor = DriftColors.InkBlack,
@@ -285,16 +285,16 @@ fun GoogleDriveFolderPickerDialog(
                             ) {
                                 Text(
                                     text = if (currentFolder.id == GoogleDriveApiClient.ROOT_FOLDER_ID) {
-                                        "Create a project folder in your Google Drive"
+                                        "Create a folder in your Google Drive"
                                     } else {
-                                        "Ready to sync into ${currentFolder.name}"
+                                        "Ready to save notes in ${currentFolder.name}"
                                     },
                                     color = DriftColors.InkBlack,
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Medium
                                 )
                                 Text(
-                                    text = "For your privacy, Drift only accesses folders it creates (never your private files). You can move any Drift folder anywhere in Google Drive later.",
+                                    text = "For your privacy, Drift can only see folders it creates—never your other Drive files. You can move this folder anywhere in Google Drive later.",
                                     color = DriftColors.InkBlack.copy(alpha = 0.58f),
                                     fontSize = 11.sp,
                                     lineHeight = 16.sp
@@ -387,7 +387,7 @@ fun GoogleDriveFolderPickerDialog(
                 shape = RoundedCornerShape(22.dp)
             ) {
                 Text(
-                    text = "USE THIS LOCATION",
+                    text = "USE THIS FOLDER",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 0.7.sp

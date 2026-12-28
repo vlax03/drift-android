@@ -32,6 +32,10 @@ data class DriftSettings(
     val driveAccountEmail: String = "",
     val driveFolderId: String = "",
     val driveFolderPath: String = "",
+    val driveMeetingsFileId: String = "",
+    val driveActionsFileId: String = "",
+    val driveReportFileId: String = "",
+    val driveGuideFileId: String = "",
     val driveAutoSyncEnabled: Boolean = true,
     val driveSyncWifiOnly: Boolean = false,
     val cloudSyncEnabled: Boolean = false,
@@ -102,6 +106,10 @@ class DriftSettingsStore private constructor(context: Context) {
         driveAccountEmail = prefs.getString(KEY_DRIVE_ACCOUNT_EMAIL, "") ?: "",
         driveFolderId = prefs.getString(KEY_DRIVE_FOLDER_ID, "") ?: "",
         driveFolderPath = prefs.getString(KEY_DRIVE_FOLDER_PATH, "") ?: "",
+        driveMeetingsFileId = prefs.getString(KEY_DRIVE_MEETINGS_FILE_ID, "") ?: "",
+        driveActionsFileId = prefs.getString(KEY_DRIVE_ACTIONS_FILE_ID, "") ?: "",
+        driveReportFileId = prefs.getString(KEY_DRIVE_REPORT_FILE_ID, "") ?: "",
+        driveGuideFileId = prefs.getString(KEY_DRIVE_GUIDE_FILE_ID, "") ?: "",
         driveAutoSyncEnabled = prefs.getBoolean(KEY_DRIVE_AUTO_SYNC, true),
         driveSyncWifiOnly = prefs.getBoolean(KEY_DRIVE_WIFI_ONLY, false),
         cloudSyncEnabled = prefs.getBoolean(KEY_CLOUD_SYNC_ENABLED, false),
@@ -131,6 +139,10 @@ class DriftSettingsStore private constructor(context: Context) {
                 .putString(KEY_DRIVE_ACCOUNT_EMAIL, next.driveAccountEmail.trim())
                 .putString(KEY_DRIVE_FOLDER_ID, next.driveFolderId.trim())
                 .putString(KEY_DRIVE_FOLDER_PATH, next.driveFolderPath.trim())
+                .putString(KEY_DRIVE_MEETINGS_FILE_ID, next.driveMeetingsFileId.trim())
+                .putString(KEY_DRIVE_ACTIONS_FILE_ID, next.driveActionsFileId.trim())
+                .putString(KEY_DRIVE_REPORT_FILE_ID, next.driveReportFileId.trim())
+                .putString(KEY_DRIVE_GUIDE_FILE_ID, next.driveGuideFileId.trim())
                 .putBoolean(KEY_DRIVE_AUTO_SYNC, next.driveAutoSyncEnabled)
                 .putBoolean(KEY_DRIVE_WIFI_ONLY, next.driveSyncWifiOnly)
                 .putBoolean(KEY_CLOUD_SYNC_ENABLED, next.cloudSyncEnabled)
@@ -170,6 +182,10 @@ class DriftSettingsStore private constructor(context: Context) {
         private const val KEY_DRIVE_ACCOUNT_EMAIL = "drive_account_email"
         private const val KEY_DRIVE_FOLDER_ID = "drive_folder_id"
         private const val KEY_DRIVE_FOLDER_PATH = "drive_folder_path"
+        private const val KEY_DRIVE_MEETINGS_FILE_ID = "drive_meetings_file_id"
+        private const val KEY_DRIVE_ACTIONS_FILE_ID = "drive_actions_file_id"
+        private const val KEY_DRIVE_REPORT_FILE_ID = "drive_report_file_id"
+        private const val KEY_DRIVE_GUIDE_FILE_ID = "drive_guide_file_id"
         private const val KEY_DRIVE_AUTO_SYNC = "drive_auto_sync_enabled"
         private const val KEY_DRIVE_WIFI_ONLY = "drive_sync_wifi_only"
         private const val KEY_CLOUD_SYNC_ENABLED = "cloud_sync_enabled"

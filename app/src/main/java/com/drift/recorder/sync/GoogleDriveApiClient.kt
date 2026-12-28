@@ -53,7 +53,8 @@ data class DriveSyncReport(
     val ok: Boolean,
     val uploadedCount: Int = 0,
     val message: String,
-    val needsReauth: Boolean = false
+    val needsReauth: Boolean = false,
+    val masterFileIds: DriveMasterFileIds = DriveMasterFileIds()
 )
 
 data class DriveAuthErrorInfo(
@@ -344,19 +345,21 @@ object GoogleDriveApiClient {
 
     /**
      * Syncs Drift's master tables (`Drift_Meetings.csv`, `Drift_Action_Items.csv`,
-     * `Drift_Field_Report.txt`) plus each transcribed recording's structured `.txt` and rich `.csv`
-     * directly into the user's selected Google Drive folder.
+     * `Drift_Field_Report.txt`), each transcribed recording's structured `.txt` and rich `.csv`,
+     * and the auto-updated AI handoff guide (`00_DRIFT_AI_INSTRUCTIONS.md`, built in memory and
+     * never stored on local device storage) directly into the user's selected Google Drive folder.
      */
     suspend fun syncAllToDriveFolder(
         context: Context,
         accessToken: String,
         folderId: String,
-        folderPath: String
+        folderPath: String,
+        accountEmail: String = ""
     ): DriveSyncReport = withContext(Dispatchers.IO) {
         if (folderId.isBlank()) {
             return@withContext DriveSyncReport(
                 ok = false,
-                message = "Select a Google Drive folder first"
+                message = "Choose a Google Drive folder first"
             )
         }
         runCatching {
@@ -371,7 +374,7 @@ object GoogleDriveApiClient {
 
             // 1. Master Google Sheets-ready CSVs + combined structured field dossier
             val meetingsCsv = TranscriptExporter.formatMeetingsSummaryCsv(recs, sumsById, actsByRec)
-            upsertFile(
+            val meetingsFileId = upsertFile(
                 accessToken = accessToken,
                 folderId = folderId,
                 fileName = "Drift_Meetings.csv",
@@ -381,7 +384,7 @@ object GoogleDriveApiClient {
             uploaded++
 
             val actionsCsv = TranscriptExporter.formatActionItemsCsv(recs.associateBy { it.id }, allActs)
-            upsertFile(
+            val actionsFileId = upsertFile(
                 accessToken = accessToken,
                 folderId = folderId,
                 fileName = "Drift_Action_Items.csv",
@@ -391,7 +394,7 @@ object GoogleDriveApiClient {
             uploaded++
 
             val masterTxt = TranscriptExporter.formatBatchStructuredTxt(recs, sumsById, actsByRec, segsByRec)
-            upsertFile(
+            val reportFileId = upsertFile(
                 accessToken = accessToken,
                 folderId = folderId,
                 fileName = "Drift_Field_Report.txt",
@@ -436,18 +439,51 @@ object GoogleDriveApiClient {
                 dao.updateSyncStatus(rec.id, SyncStatus.SYNCED, null)
             }
 
+            // 3. In-memory AI handoff manual (00_DRIFT_AI_INSTRUCTIONS.md) uploaded straight to Drive
+            val preGuideIds = DriveMasterFileIds(
+                meetingsCsvId = meetingsFileId,
+                actionItemsCsvId = actionsFileId,
+                fieldReportTxtId = reportFileId
+            )
+            val guideMarkdown = AiHandoffGuideGenerator.generate(
+                AiHandoffContext(
+                    accountEmail = accountEmail,
+                    folderId = folderId,
+                    folderPath = folderPath,
+                    masterFileIds = preGuideIds,
+                    recordings = recs,
+                    summariesById = sumsById,
+                    actionsByRecordingId = actsByRec,
+                    segmentsByRecordingId = segsByRec
+                )
+            )
+            val guideFileId = upsertFile(
+                accessToken = accessToken,
+                folderId = folderId,
+                fileName = AiHandoffGuideGenerator.FILE_NAME,
+                mimeType = AiHandoffGuideGenerator.MIME_TYPE,
+                contentBytes = guideMarkdown.toByteArray(Charsets.UTF_8)
+            )
+            uploaded++
+
             val label = folderPath.ifBlank { ROOT_FOLDER_NAME }
+            val summaryMsg = if (recs.isEmpty()) {
+                "Synced AI Setup Guide & starter files to $label"
+            } else {
+                "Synced ${recs.size} meeting${if (recs.size == 1) "" else "s"} + AI Setup Guide to $label"
+            }
             DriveSyncReport(
                 ok = true,
                 uploadedCount = uploaded,
-                message = "Synced ${recs.size} meeting${if (recs.size == 1) "" else "s"} ($uploaded files) to $label"
+                message = summaryMsg,
+                masterFileIds = preGuideIds.copy(guideFileId = guideFileId)
             )
         }.getOrElse { err ->
             val msg = err.message ?: "Google Drive sync failed"
             val isAuth = msg.contains("401") || msg.contains("UNAUTHENTICATED", ignoreCase = true)
             DriveSyncReport(
                 ok = false,
-                message = if (isAuth) "Google session expired — tap Connect to re-authorize" else msg,
+                message = if (isAuth) "Google sign-in expired — tap Connect to sign in again" else msg,
                 needsReauth = isAuth
             )
         }

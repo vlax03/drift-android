@@ -924,4 +924,92 @@ class DriftSmokeTest {
         )
         assertTrue(com.drift.recorder.sync.GoogleDriveApiClient.hasRequiredDriveScope(emptyList()))
     }
+
+    @Test
+    fun aiHandoffGuideGeneratorCoversInitialEmptySetupAndPopulatedLibrary() {
+        val gen = com.drift.recorder.sync.AiHandoffGuideGenerator
+
+        // Folder & file URL helpers handle root, blank, and normal IDs
+        assertEquals("https://drive.google.com/drive/my-drive", gen.buildFolderUrl("root"))
+        assertEquals("https://drive.google.com/drive/my-drive", gen.buildFolderUrl("  "))
+        assertEquals("https://drive.google.com/drive/folders/abc123", gen.buildFolderUrl("abc123"))
+        assertNull(gen.buildFileUrl("  "))
+        assertEquals("https://drive.google.com/file/d/file999/view", gen.buildFileUrl("file999"))
+        assertEquals("Q1 \\| Plan Review", gen.escapeMdCell("Q1 | Plan\nReview"))
+
+        // 1. Initial setup with 0 recordings still produces a complete manual
+        val emptyGuide = gen.generate(
+            com.drift.recorder.sync.AiHandoffContext(
+                accountEmail = "user@example.com",
+                folderId = "folder_abc",
+                folderPath = "My Drive / Drift",
+                masterFileIds = com.drift.recorder.sync.DriveMasterFileIds(
+                    meetingsCsvId = "id_meetings",
+                    actionItemsCsvId = "id_actions",
+                    fieldReportTxtId = "id_report"
+                ),
+                syncedAtMs = 1_798_300_000_000L
+            )
+        )
+        assertTrue(emptyGuide.contains("# Drift Workspace — AI Assistant Instructions"))
+        assertTrue(emptyGuide.contains("user@example.com"))
+        assertTrue(emptyGuide.contains("folder_abc"))
+        assertTrue(emptyGuide.contains("https://drive.google.com/drive/folders/folder_abc"))
+        assertTrue(emptyGuide.contains("https://drive.google.com/file/d/id_meetings/view"))
+        assertTrue(emptyGuide.contains("'folder_abc' in parents and trashed = false"))
+        assertTrue(emptyGuide.contains("Drift_Meetings.csv"))
+        assertTrue(emptyGuide.contains("Drift_Action_Items.csv"))
+        assertTrue(emptyGuide.contains("Drift_Field_Report.txt"))
+        assertTrue(emptyGuide.contains("No recordings have been synced to this folder yet"))
+        assertTrue(emptyGuide.contains("AI_Outputs/"))
+
+        // 2. Populated library includes sorted index, participants, tags, and action item counts
+        val olderMs = java.time.ZonedDateTime.of(2026, 12, 20, 10, 0, 0, 0, java.time.ZoneOffset.UTC)
+            .toInstant().toEpochMilli()
+        val newerMs = java.time.ZonedDateTime.of(2026, 12, 26, 15, 0, 0, 0, java.time.ZoneOffset.UTC)
+            .toInstant().toEpochMilli()
+
+        val recOlder = RecordingEntity(
+            id = "rec-old",
+            title = "Budget | Q1",
+            createdAtMs = olderMs,
+            durationMs = 60_000L,
+            speechDurationMs = 55_000L,
+            inputSource = "PHONE MIC",
+            tagLabel = "Finance"
+        )
+        val recNewer = RecordingEntity(
+            id = "rec-new",
+            title = "Site Walkthrough",
+            createdAtMs = newerMs,
+            durationMs = 120_000L,
+            speechDurationMs = 110_000L,
+            inputSource = "BT HEADSET",
+            tagLabel = "Client"
+        )
+        val segsNew = listOf(
+            SegmentEntity(1, recNewer.id, 0L, newerMs, "Alex", "I'll send the quote tomorrow.")
+        )
+        val sumNew = com.drift.recorder.ai.LocalMeetingSummarizer.summarize(recNewer, segsNew, java.time.ZoneOffset.UTC)
+
+        val populatedGuide = gen.generate(
+            com.drift.recorder.sync.AiHandoffContext(
+                accountEmail = "user@example.com",
+                folderId = "folder_abc",
+                folderPath = "My Drive / Drift",
+                recordings = listOf(recOlder, recNewer),
+                summariesById = mapOf(recNewer.id to sumNew.summary),
+                actionsByRecordingId = mapOf(recNewer.id to sumNew.actionItems),
+                segmentsByRecordingId = mapOf(recOlder.id to emptyList(), recNewer.id to segsNew),
+                syncedAtMs = newerMs
+            )
+        )
+        assertTrue(populatedGuide.contains("2 recordings (1 transcribed)"))
+        assertTrue(populatedGuide.contains("Client, Finance"))
+        assertTrue(populatedGuide.contains("`2026-12-26_Site_Walkthrough.txt`"))
+        assertTrue(populatedGuide.contains("Budget \\| Q1"))
+        assertTrue(populatedGuide.contains("_(not yet transcribed)_"))
+        // Newer recording appears before older recording in the index table
+        assertTrue(populatedGuide.indexOf("Site Walkthrough") < populatedGuide.indexOf("Budget \\| Q1"))
+    }
 }
