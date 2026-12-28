@@ -23,7 +23,8 @@ class GoogleDriveSyncWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
-        val settings = DriftSettingsStore.get(applicationContext).current
+        val settingsStore = DriftSettingsStore.get(applicationContext)
+        val settings = settingsStore.current
         if (!settings.isDriveLocationReady) return Result.success()
 
         val token = GoogleDriveApiClient.getSilentAccessToken(
@@ -35,8 +36,24 @@ class GoogleDriveSyncWorker(
             context = applicationContext,
             accessToken = token,
             folderId = settings.driveFolderId,
-            folderPath = settings.driveFolderPath
+            folderPath = settings.driveFolderPath,
+            accountEmail = settings.driveAccountEmail
         )
+
+        if (report.ok) {
+            settingsStore.update { cur ->
+                if (cur.driveFolderId == settings.driveFolderId) {
+                    cur.copy(
+                        driveMeetingsFileId = report.masterFileIds.meetingsCsvId,
+                        driveActionsFileId = report.masterFileIds.actionItemsCsvId,
+                        driveReportFileId = report.masterFileIds.fieldReportTxtId,
+                        driveGuideFileId = report.masterFileIds.guideFileId
+                    )
+                } else {
+                    cur
+                }
+            }
+        }
 
         return when {
             report.ok -> Result.success()

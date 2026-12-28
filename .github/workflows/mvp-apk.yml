@@ -75,36 +75,37 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew assembleDebug
 
-      - name: Package v0.5.6 Bundled MVP APK & checksum
+      - name: Package v0.5.7 Bundled MVP APK & checksum
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.5.6-mvp.apk
-          (cd dist && sha256sum drift-v0.5.6-mvp.apk > SHA256SUMS.txt)
-          ls -lh dist/drift-v0.5.6-mvp.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/drift-v0.5.7-mvp.apk
+          (cd dist && sha256sum drift-v0.5.7-mvp.apk > SHA256SUMS.txt)
+          ls -lh dist/drift-v0.5.7-mvp.apk
           cat dist/SHA256SUMS.txt
 
       - name: Clean up temporary keystore
         if: always()
         run: rm -f "$RUNNER_TEMP/drift-signing.jks"
 
-      - name: Publish v0.5.6 (Google Drive OAuth Fix & Diagnostics)
+      - name: Publish v0.5.7 (AI Setup Guide in Drive & Plain-English Settings)
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: v0.5.6
-          name: Drift v0.5.6 (Google Drive OAuth Fix & Diagnostics)
+          tag_name: v0.5.7
+          name: Drift v0.5.7 (AI Setup Guide in Drive & Plain-English Settings)
           prerelease: true
           body: |
             ### Direct Android App Download (APK Only)
-            **[Download `drift-v0.5.6-mvp.apk`](https://github.com/vlax03/drift-android/releases/download/v0.5.6/drift-v0.5.6-mvp.apk)** *(Android 10+ `arm64-v8a` app + bundled Standard offline speech models only — contains no GitHub repo/source files; ignore GitHub's auto-generated `Source code (zip/tar.gz)` links below).*
+            **[Download `drift-v0.5.7-mvp.apk`](https://github.com/vlax03/drift-android/releases/download/v0.5.7/drift-v0.5.7-mvp.apk)** *(Android 10+ `arm64-v8a` app + bundled Standard offline speech models only — contains no GitHub repo/source files; ignore GitHub's auto-generated `Source code (zip/tar.gz)` links below).*
 
-            ### What's Fixed in `v0.5.6`
-            - **Fixed Google Drive Authorization Result & Error Handling (`MainActivity`, `GoogleDriveApiClient`):**
-              - Always parses Google Play Services `getAuthorizationResultFromIntent(data)` even when the resolution activity returns `RESULT_CANCELED`, so Play Services errors (`8: UNREGISTERED_ON_API_CONSOLE`, `10: DEVELOPER_ERROR`, `16: Account reauth failed`, `7: NETWORK_ERROR`) are no longer swallowed behind a misleading `"Google Drive permission was not granted"` message.
-              - Detects Play Services `[16] Account reauth failed` and sub-1.5s auto-dismissed consent resolutions, automatically surfacing the real Play Services status code and the **OAuth Setup & APK SHA-1** card.
-              - Validates that the `drive.file` scope checkbox was actually granted on Google's granular consent screen, and preserves pending Drive auth state across Activity recreation.
-            - **Updated In-App OAuth Setup Card (`SettingsScreen`):**
-              - Added an always-accessible **OAuth setup & APK SHA-1 fingerprint** toggle with updated Google Cloud **Google Auth Platform** steps and 1-tap SHA-1 copy.
-            - Signed with Drift's permanent signing key (seamless in-place upgrade over `v0.5.5`).
+            ### What's New in `v0.5.7`
+            - **Auto-Synced AI Setup Guide in Google Drive (`00_DRIFT_AI_INSTRUCTIONS.md`):**
+              - Created automatically the moment you connect Google Drive and pick a folder (even before your first recording) and refreshed on every sync—generated in memory with nothing extra stored on your phone.
+              - Includes your Drive folder ID/URL, direct links to master files (`Drift_Meetings.csv`, `Drift_Action_Items.csv`, `Drift_Field_Report.txt`), exact CSV/TXT schemas, a live index of recent meetings, and connection instructions for ChatGPT, Claude, Gemini, and AI agents.
+              - Added **OPEN IN DRIVE** and **COPY TEXT** quick actions right inside the connected Google Drive card in Settings.
+            - **Plain-English Settings Redesign:**
+              - Reorganized Settings in natural workflow order (**Google Drive & AI** → **Recording & Voices** → **Notes & Phone Storage** → **View on Your Computer** → collapsed **More Options**).
+              - Rewrote toggle names and `?` help callouts in simple, everyday language and tucked power-user/developer tools cleanly into **More Options**.
+            - Signed with Drift's permanent signing key (seamless in-place upgrade over `v0.5.6`).
           files: |
-            dist/drift-v0.5.6-mvp.apk
+            dist/drift-v0.5.7-mvp.apk
             dist/SHA256SUMS.txt

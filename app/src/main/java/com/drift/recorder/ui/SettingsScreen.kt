@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.sp
 import com.drift.recorder.BuildConfig
 import com.drift.recorder.data.DriftSettings
 import com.drift.recorder.data.InputValidator
+import com.drift.recorder.sync.AiHandoffGuideGenerator
 import com.drift.recorder.sync.CloudSyncWorker
 import com.drift.recorder.sync.GoogleDriveApiClient
 import com.drift.recorder.sync.GoogleWorkspaceSetup
@@ -74,6 +75,8 @@ fun SettingsScreen(
     onConnectGoogleDrive: () -> Unit,
     onChooseDriveFolder: () -> Unit,
     onSyncGoogleDriveNow: () -> Unit,
+    onOpenAiGuideInDrive: () -> Unit,
+    onCopyAiGuide: (onCopied: () -> Unit) -> Unit,
     onDisconnectGoogleDrive: () -> Unit,
     onSaveMeetingsToDrive: () -> Unit,
     onSaveActionItemsToDrive: () -> Unit,
@@ -87,14 +90,20 @@ fun SettingsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var openHelpKey by remember { mutableStateOf<String?>(null) }
+    var copiedGuideBanner by remember(settings.driveFolderId, settings.driveGuideFileId) {
+        mutableStateOf(false)
+    }
     var copiedScriptBanner by remember { mutableStateOf(false) }
     var copiedSha1Banner by remember { mutableStateOf(false) }
     var isTestingWebhook by remember { mutableStateOf(false) }
     var webhookTestResult by remember { mutableStateOf<WebhookTestResult?>(null) }
-    var showQuickShareTools by remember { mutableStateOf(false) }
-    var showAdvancedSheetsSync by remember {
+    var showMoreOptions by remember {
         mutableStateOf(settings.cloudSyncEnabled || settings.cloudSyncWebhookUrl.isNotBlank())
     }
+    var showCustomSheetsSetup by remember {
+        mutableStateOf(settings.cloudSyncEnabled || settings.cloudSyncWebhookUrl.isNotBlank())
+    }
+    var showDeveloperSetupInfo by remember { mutableStateOf(false) }
     val appSha1 = remember { GoogleDriveApiClient.getAppSigningSha1(context) }
 
     fun toggleHelp(key: String) {
@@ -118,271 +127,11 @@ fun SettingsScreen(
             modifier = Modifier.padding(bottom = 6.dp)
         )
 
-        MinimalSectionLabel("TRANSCRIPTION & LOCAL SUMMARY")
+        // =========================================================================
+        // 1. GOOGLE DRIVE & AI (Hero setup at the top)
+        // =========================================================================
+        MinimalSectionLabel("GOOGLE DRIVE & AI")
 
-        HelpToggleRow(
-            helpKey = "auto_transcribe",
-            openHelpKey = openHelpKey,
-            onToggleHelp = ::toggleHelp,
-            title = "Auto-transcribe after recording",
-            helpText = "Starts local transcription automatically the moment you stop and save a recording — works on battery, cellular data, or offline.",
-            checked = settings.autoTranscribeAfterCapture,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(autoTranscribeAfterCapture = v) } }
-        )
-
-        HelpToggleRow(
-            helpKey = "auto_summarize",
-            openHelpKey = openHelpKey,
-            onToggleHelp = ::toggleHelp,
-            title = "Auto-summarize locally on phone",
-            helpText = "Runs Drift's 100% offline on-device summarizer right after transcription to extract what was discussed, decisions, action items by party, and deadlines.",
-            checked = settings.autoSummarizeAfterTranscript,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(autoSummarizeAfterTranscript = v) } }
-        )
-
-        HelpToggleRow(
-            helpKey = "charge_only",
-            openHelpKey = openHelpKey,
-            onToggleHelp = ::toggleHelp,
-            title = "Wait for charger to transcribe",
-            helpText = "OFF (default) transcribes on battery right away. Turn ON to save battery in the field and wait until plugged in.",
-            checked = settings.transcribeOnlyWhenCharging,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(transcribeOnlyWhenCharging = v) } }
-        )
-
-        HelpToggleRow(
-            helpKey = "wifi_transcribe",
-            openHelpKey = openHelpKey,
-            onToggleHelp = ::toggleHelp,
-            title = "Wait for Wi-Fi to transcribe",
-            helpText = "OFF (default) allows transcription on cellular data or completely offline. Turn ON to wait for Wi-Fi before starting background jobs.",
-            checked = settings.transcribeOnlyOnWifi,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(transcribeOnlyOnWifi = v) } }
-        )
-
-        HelpToggleRow(
-            helpKey = "trim_silence",
-            openHelpKey = openHelpKey,
-            onToggleHelp = ::toggleHelp,
-            title = "Trim silence",
-            helpText = "OFF (default) records 100% unmodified raw audio without cutting pauses. Turn ON to skip dead air while keeping a 0.25s pre-roll before speech starts.",
-            checked = settings.trimSilenceDuringCapture,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(trimSilenceDuringCapture = v) } }
-        )
-
-        HelpToggleRow(
-            helpKey = "auto_delete",
-            openHelpKey = openHelpKey,
-            onToggleHelp = ::toggleHelp,
-            title = "Auto-delete audio after verify",
-            helpText = "OFF (default) keeps audio files until you manually tap Drop Audio in Library. Turn ON to automatically remove audio once a transcript passes validation.",
-            checked = settings.autoDeleteAudioAfterValidation,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(autoDeleteAudioAfterValidation = v) } }
-        )
-
-        if (pendingChargeCount > 0) {
-            OutlinedButton(
-                onClick = onTranscribeNow,
-                border = BorderStroke(1.dp, DriftColors.InkBlack),
-                shape = RoundedCornerShape(24.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 4.dp)
-            ) {
-                Text(
-                    text = "TRANSCRIBE $pendingChargeCount PENDING",
-                    color = DriftColors.InkBlack,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 1.sp
-                )
-            }
-        }
-
-        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
-        MinimalSectionLabel("SPEAKERS & AUDIO")
-
-        HelpToggleRow(
-            helpKey = "speaker_id",
-            openHelpKey = openHelpKey,
-            onToggleHelp = ::toggleHelp,
-            title = "Identify speakers",
-            helpText = "Separates voices into Speaker 1, Speaker 2, etc. Tap any speaker name in Library to rename them (e.g. Speaker 1 -> Alex) and automatically update action item owners.",
-            checked = settings.speakerIdEnabled,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(speakerIdEnabled = v) } }
-        )
-
-        HelpToggleRow(
-            helpKey = "overlap_iso",
-            openHelpKey = openHelpKey,
-            onToggleHelp = ::toggleHelp,
-            title = "Isolate overlapping voices",
-            helpText = "When two people talk at the same time, isolates each speaker's voice separately before transcribing so cross-talk stays accurate.",
-            checked = settings.isolateOverlappingSpeech,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(isolateOverlappingSpeech = v) } }
-        )
-
-        Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text(
-                        text = "Expected speakers",
-                        color = DriftColors.InkBlack,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    HelpBubble(
-                        active = openHelpKey == "expected_speakers",
-                        onClick = { toggleHelp("expected_speakers") }
-                    )
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(-1 to "AUTO", 2 to "2", 3 to "3", 4 to "4").forEach { (value, label) ->
-                        val selected = settings.expectedSpeakers == value
-                        Surface(
-                            color = if (selected) DriftColors.InkBlack else DriftColors.IceWash,
-                            shape = CircleShape,
-                            modifier = Modifier.clickable {
-                                onUpdateSettings { it.copy(expectedSpeakers = value) }
-                            }
-                        ) {
-                            Text(
-                                text = label,
-                                color = if (selected) DriftColors.CanvasWhite else DriftColors.BlueInk,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
-                            )
-                        }
-                    }
-                }
-            }
-            AnimatedVisibility(visible = openHelpKey == "expected_speakers") {
-                HelpCallout(
-                    "Set to 2 for a 1-on-1 conversation so two voices never split into extra speakers. Use AUTO when group size varies."
-                )
-            }
-        }
-
-        HelpToggleRow(
-            helpKey = "ding_dong",
-            openHelpKey = openHelpKey,
-            onToggleHelp = ::toggleHelp,
-            title = "Headphone Ding / Dong cues",
-            helpText = "One press on your Bluetooth or wired headset button pauses (Dong) or resumes (Ding) capture without touching your phone.",
-            checked = settings.audioCuesEnabled,
-            onCheckedChange = { v -> onUpdateSettings { it.copy(audioCuesEnabled = v) } }
-        )
-
-        if (settings.audioCuesEnabled) {
-            OutlinedButton(
-                onClick = onTestDingDong,
-                border = BorderStroke(1.dp, DriftColors.Hairline),
-                shape = RoundedCornerShape(24.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = "TEST DING / DONG",
-                    color = DriftColors.InkBlack,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    letterSpacing = 1.sp
-                )
-            }
-        }
-
-        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
-        MinimalSectionLabel("LAPTOP ACCESS (FREE)")
-
-        HelpToggleRow(
-            helpKey = "laptop_bridge",
-            openHelpKey = openHelpKey,
-            onToggleHelp = ::toggleHelp,
-            title = "Open on laptop (Wi-Fi Bridge)",
-            helpText = "Serves a temporary PIN-protected dashboard straight from your phone over local Wi-Fi. Open the URL in your laptop browser to filter meetings, view all action items & deadlines, download CSV/Markdown, or copy AI prompt packs — $0 and zero software to install.",
-            checked = laptopBridge.isRunning,
-            onCheckedChange = onToggleLaptopBridge
-        )
-
-        AnimatedVisibility(visible = laptopBridge.isRunning || !laptopBridge.error.isNullOrBlank()) {
-            Surface(
-                color = DriftColors.IceWash.copy(alpha = 0.7f),
-                shape = RoundedCornerShape(10.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    if (!laptopBridge.error.isNullOrBlank()) {
-                        Text(
-                            text = laptopBridge.error,
-                            color = DriftColors.BlueInk,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    } else if (!laptopBridge.url.isNullOrBlank() && !laptopBridge.pin.isNullOrBlank()) {
-                        Text(
-                            text = "Open in your laptop browser (same Wi-Fi):",
-                            color = DriftColors.InkBlack.copy(alpha = 0.7f),
-                            fontSize = 11.sp
-                        )
-                        Text(
-                            text = laptopBridge.url,
-                            color = DriftColors.InkBlack,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "PIN: ${laptopBridge.pin}",
-                                color = DriftColors.BlueInk,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 2.sp
-                            )
-                            Text(
-                                text = "SHARE LINK",
-                                color = DriftColors.InkBlack,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.8.sp,
-                                modifier = Modifier.clickable {
-                                    TranscriptExporter.sharePlainText(
-                                        context = context,
-                                        subject = "Drift Laptop Bridge",
-                                        body = "Drift Laptop Bridge\nURL: ${laptopBridge.url}\nPIN: ${laptopBridge.pin}",
-                                        chooserTitle = "Send link to laptop"
-                                    )
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
-        MinimalSectionLabel("GOOGLE DRIVE SYNC ($0)")
-
-        // Primary card: Connect Google Drive -> Pick Account -> Pick Project/Folder Location -> Auto-Sync
         Surface(
             color = DriftColors.IceWash.copy(alpha = 0.55f),
             shape = RoundedCornerShape(12.dp),
@@ -394,17 +143,17 @@ fun SettingsScreen(
             ) {
                 if (!settings.isDriveConnected) {
                     Text(
-                        text = "DIRECT GOOGLE DRIVE SYNC",
+                        text = "AUTO-BACKUP & AI HANDOFF",
                         color = DriftColors.BlueInk,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = 1.sp
                     )
                     Text(
-                        text = "Connect your Google account and pick a Drive folder (project location). Drift automatically syncs your Meetings CSV, Action Items CSV, and structured .txt reports straight into that folder.",
-                        color = DriftColors.InkBlack.copy(alpha = 0.8f),
+                        text = "Back up your notes to Google Drive automatically. Drift also saves an AI Setup Guide in your folder so ChatGPT, Claude, or Gemini can read your notes right away.",
+                        color = DriftColors.InkBlack.copy(alpha = 0.82f),
                         fontSize = 12.sp,
-                        lineHeight = 17.sp
+                        lineHeight = 18.sp
                     )
                     Button(
                         onClick = onConnectGoogleDrive,
@@ -426,7 +175,7 @@ fun SettingsScreen(
                         )
                     }
                 } else {
-                    // Connected account header
+                    // Connected Google account header
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -473,7 +222,7 @@ fun SettingsScreen(
 
                     HorizontalDivider(color = DriftColors.Hairline, thickness = 0.7.dp)
 
-                    // Project / Folder Location row
+                    // Save Folder row
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -481,7 +230,7 @@ fun SettingsScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text(
-                                text = "DRIVE LOCATION (PROJECT FOLDER)",
+                                text = "SAVE FOLDER",
                                 color = DriftColors.BlueInk,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
@@ -491,7 +240,7 @@ fun SettingsScreen(
                                 text = if (settings.driveFolderId.isNotBlank()) {
                                     settings.driveFolderPath.ifBlank { GoogleDriveApiClient.ROOT_FOLDER_NAME }
                                 } else {
-                                    "Not selected — tap Choose Location"
+                                    "Not chosen yet — tap Choose"
                                 },
                                 color = if (settings.driveFolderId.isNotBlank()) {
                                     DriftColors.InkBlack
@@ -525,8 +274,8 @@ fun SettingsScreen(
                         helpKey = "drive_auto_sync",
                         openHelpKey = openHelpKey,
                         onToggleHelp = ::toggleHelp,
-                        title = "Auto-sync after recording",
-                        helpText = "Automatically uploads updated Drift_Meetings.csv, Drift_Action_Items.csv, and per-meeting .txt / .csv reports into your chosen Drive location.",
+                        title = "Sync automatically after recording",
+                        helpText = "Saves your updated meeting notes, to-do lists, transcripts, and AI Setup Guide to Google Drive right after each recording is turned into text.",
                         checked = settings.driveAutoSyncEnabled,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(driveAutoSyncEnabled = v) } }
                     )
@@ -535,8 +284,8 @@ fun SettingsScreen(
                         helpKey = "drive_wifi_only",
                         openHelpKey = openHelpKey,
                         onToggleHelp = ::toggleHelp,
-                        title = "Drive sync on Wi-Fi only",
-                        helpText = "OFF (default) syncs over cellular or Wi-Fi right away in the field. Turn ON to wait for Wi-Fi.",
+                        title = "Only sync on Wi-Fi",
+                        helpText = "Leave OFF to sync right away on cellular or Wi-Fi. Turn ON if you want Drift to wait for Wi-Fi before uploading.",
                         checked = settings.driveSyncWifiOnly,
                         onCheckedChange = { v -> onUpdateSettings { it.copy(driveSyncWifiOnly = v) } }
                     )
@@ -559,13 +308,100 @@ fun SettingsScreen(
                         Text(
                             text = when {
                                 driveSyncBusy -> "SYNCING TO DRIVE..."
-                                settings.driveFolderId.isBlank() -> "CHOOSE DRIVE LOCATION"
+                                settings.driveFolderId.isBlank() -> "CHOOSE DRIVE FOLDER"
                                 else -> "SYNC TO DRIVE NOW"
                             },
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 0.9.sp
                         )
+                    }
+
+                    // AI Setup Guide quick actions (zero local files stored)
+                    if (settings.isDriveLocationReady) {
+                        Surface(
+                            color = DriftColors.CanvasWhite,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, DriftColors.Hairline),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(11.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "AI SETUP GUIDE",
+                                        color = DriftColors.BlueInk,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 0.9.sp
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    HelpBubble(
+                                        active = openHelpKey == "ai_setup_guide",
+                                        onClick = { toggleHelp("ai_setup_guide") }
+                                    )
+                                }
+                                Text(
+                                    text = "Saved as ${AiHandoffGuideGenerator.FILE_NAME} in your Drive folder. Give it to ChatGPT, Claude, or Gemini so it knows how to read your notes.",
+                                    color = DriftColors.InkBlack.copy(alpha = 0.78f),
+                                    fontSize = 11.sp,
+                                    lineHeight = 16.sp
+                                )
+                                AnimatedVisibility(visible = openHelpKey == "ai_setup_guide") {
+                                    HelpCallout(
+                                        "Every time Drift syncs to Google Drive, it refreshes this instruction file inside your Drive folder (nothing extra is saved on your phone). Open it in Drive or copy the text to paste straight into an AI chat."
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onOpenAiGuideInDrive,
+                                        enabled = !driveSyncBusy,
+                                        border = BorderStroke(1.dp, DriftColors.InkBlack),
+                                        shape = RoundedCornerShape(18.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(34.dp)
+                                    ) {
+                                        Text(
+                                            text = "OPEN IN DRIVE",
+                                            color = DriftColors.InkBlack,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 0.6.sp
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            onCopyAiGuide { copiedGuideBanner = true }
+                                        },
+                                        enabled = !driveSyncBusy,
+                                        border = BorderStroke(1.dp, DriftColors.BlueInk),
+                                        shape = RoundedCornerShape(18.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(34.dp)
+                                    ) {
+                                        Text(
+                                            text = if (copiedGuideBanner) "COPIED ✓" else "COPY TEXT",
+                                            color = DriftColors.BlueInk,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 0.6.sp
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -579,115 +415,322 @@ fun SettingsScreen(
                     )
                 }
 
-                var showOAuthSetupCard by remember(driveNeedsOAuthSetupHint) {
-                    mutableStateOf(driveNeedsOAuthSetupHint)
+                // Auto-expand developer OAuth diagnostics only if an actual OAuth setup error occurred
+                AnimatedVisibility(visible = driveNeedsOAuthSetupHint) {
+                    OAuthDeveloperSetupCard(
+                        packageName = context.packageName,
+                        appSha1 = appSha1,
+                        copiedSha1Banner = copiedSha1Banner,
+                        onCopySha1 = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("Drift APK SHA-1", appSha1))
+                            copiedSha1Banner = true
+                        }
+                    )
+                }
+            }
+        }
+
+        // =========================================================================
+        // 2. RECORDING & VOICES (While you are recording)
+        // =========================================================================
+        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
+        MinimalSectionLabel("RECORDING & VOICES")
+
+        HelpToggleRow(
+            helpKey = "speaker_id",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Separate different speakers",
+            helpText = "Labels each person's voice as Speaker 1, Speaker 2, and so on. Tap any speaker name in Library to replace it with their real name.",
+            checked = settings.speakerIdEnabled,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(speakerIdEnabled = v) } }
+        )
+
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        text = "People in the room",
+                        color = DriftColors.InkBlack,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    HelpBubble(
+                        active = openHelpKey == "expected_speakers",
+                        onClick = { toggleHelp("expected_speakers") }
+                    )
                 }
 
-                if (!settings.isDriveConnected || driveNeedsOAuthSetupHint) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { showOAuthSetupCard = !showOAuthSetupCard }
-                            .padding(vertical = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "OAuth setup & APK SHA-1 fingerprint",
-                            color = DriftColors.InkBlack.copy(alpha = 0.65f),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Text(
-                            text = if (showOAuthSetupCard) "HIDE" else "SHOW",
-                            color = DriftColors.BlueInk,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.6.sp
-                        )
-                    }
-                }
-
-                // Publisher/developer OAuth registration details (auto-expanded on OAuth config/reauth error)
-                AnimatedVisibility(visible = showOAuthSetupCard) {
-                    Surface(
-                        color = DriftColors.CanvasWhite,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, DriftColors.BlueInk.copy(alpha = 0.45f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(-1 to "AUTO", 2 to "2", 3 to "3", 4 to "4").forEach { (value, label) ->
+                        val selected = settings.expectedSpeakers == value
+                        Surface(
+                            color = if (selected) DriftColors.InkBlack else DriftColors.IceWash,
+                            shape = CircleShape,
+                            modifier = Modifier.clickable {
+                                onUpdateSettings { it.copy(expectedSpeakers = value) }
+                            }
                         ) {
                             Text(
-                                text = "APP PUBLISHER GOOGLE OAUTH SETUP ($0)",
-                                color = DriftColors.BlueInk,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.8.sp
-                            )
-                            Text(
-                                text = "Set up once in console.cloud.google.com (no billing; works for all public users):\n" +
-                                    "1. APIs & Services → Library → Enable Google Drive API.\n" +
-                                    "2. Google Auth Platform → Audience → External → Publish App (or add your email under Test users).\n" +
-                                    "3. Google Auth Platform → Data Access → Add non-sensitive scope drive.file.\n" +
-                                    "4. Google Auth Platform → Clients → Create Client → Android with package & SHA-1 below (wait 2–5 min):",
-                                color = DriftColors.InkBlack.copy(alpha = 0.82f),
+                                text = label,
+                                color = if (selected) DriftColors.CanvasWhite else DriftColors.BlueInk,
                                 fontSize = 11.sp,
-                                lineHeight = 16.sp
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+            }
+            AnimatedVisibility(visible = openHelpKey == "expected_speakers") {
+                HelpCallout(
+                    "Pick 2 for a one-on-one chat so Drift doesn't split two voices into extra speakers. Leave on AUTO when group sizes change."
+                )
+            }
+        }
+
+        HelpToggleRow(
+            helpKey = "overlap_iso",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Handle overlapping voices",
+            helpText = "Keeps the written text clearer when two people talk over each other at the same time.",
+            checked = settings.isolateOverlappingSpeech,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(isolateOverlappingSpeech = v) } }
+        )
+
+        HelpToggleRow(
+            helpKey = "trim_silence",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Skip long silences",
+            helpText = "Leave OFF to record everything as-is. Turn ON to skip quiet dead air during long pauses so audio files stay smaller.",
+            checked = settings.trimSilenceDuringCapture,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(trimSilenceDuringCapture = v) } }
+        )
+
+        HelpToggleRow(
+            helpKey = "ding_dong",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Headphone button sounds",
+            helpText = "Press your wired or Bluetooth headphone button once to pause (low tone) or resume (high tone) without pulling out your phone.",
+            checked = settings.audioCuesEnabled,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(audioCuesEnabled = v) } }
+        )
+
+        if (settings.audioCuesEnabled) {
+            OutlinedButton(
+                onClick = onTestDingDong,
+                border = BorderStroke(1.dp, DriftColors.Hairline),
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "TEST SOUNDS",
+                    color = DriftColors.InkBlack,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    letterSpacing = 1.sp
+                )
+            }
+        }
+
+        // =========================================================================
+        // 3. NOTES & PHONE STORAGE (After you stop recording)
+        // =========================================================================
+        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
+        MinimalSectionLabel("NOTES & PHONE STORAGE")
+
+        HelpToggleRow(
+            helpKey = "auto_transcribe",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Turn recordings into text automatically",
+            helpText = "Starts turning your audio into written text right after you stop recording. Everything runs on your phone—no internet needed.",
+            checked = settings.autoTranscribeAfterCapture,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(autoTranscribeAfterCapture = v) } }
+        )
+
+        HelpToggleRow(
+            helpKey = "auto_summarize",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Create automatic summaries",
+            helpText = "Pulls out a short summary, key decisions, and to-do items with due dates right after each recording is turned into text.",
+            checked = settings.autoSummarizeAfterTranscript,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(autoSummarizeAfterTranscript = v) } }
+        )
+
+        HelpToggleRow(
+            helpKey = "auto_delete",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Delete audio after text is saved",
+            helpText = "Frees up phone storage by removing the audio file once Drift confirms your written transcript looks good. Leave OFF if you want to keep recordings.",
+            checked = settings.autoDeleteAudioAfterValidation,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(autoDeleteAudioAfterValidation = v) } }
+        )
+
+        HelpToggleRow(
+            helpKey = "charge_only",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Only process when plugged in",
+            helpText = "Leave OFF to get written text right away on battery. Turn ON to save battery and wait until your phone is charging.",
+            checked = settings.transcribeOnlyWhenCharging,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(transcribeOnlyWhenCharging = v) } }
+        )
+
+        HelpToggleRow(
+            helpKey = "wifi_transcribe",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Only process on Wi-Fi",
+            helpText = "Leave OFF to turn recordings into text anywhere (even offline). Turn ON if you only want background processing to run on Wi-Fi.",
+            checked = settings.transcribeOnlyOnWifi,
+            onCheckedChange = { v -> onUpdateSettings { it.copy(transcribeOnlyOnWifi = v) } }
+        )
+
+        if (pendingChargeCount > 0) {
+            OutlinedButton(
+                onClick = onTranscribeNow,
+                border = BorderStroke(1.dp, DriftColors.InkBlack),
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp)
+            ) {
+                Text(
+                    text = "TURN $pendingChargeCount RECORDING${if (pendingChargeCount == 1) "" else "S"} INTO TEXT",
+                    color = DriftColors.InkBlack,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 1.sp
+                )
+            }
+        }
+
+        // =========================================================================
+        // 4. VIEW ON YOUR COMPUTER
+        // =========================================================================
+        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
+        MinimalSectionLabel("VIEW ON YOUR COMPUTER")
+
+        HelpToggleRow(
+            helpKey = "laptop_bridge",
+            openHelpKey = openHelpKey,
+            onToggleHelp = ::toggleHelp,
+            title = "Open notes on a laptop or computer",
+            helpText = "Gives you a private web address and 6-digit PIN to type into your computer's browser (on the same Wi-Fi) so you can read, search, and save your notes—no download needed.",
+            checked = laptopBridge.isRunning,
+            onCheckedChange = onToggleLaptopBridge
+        )
+
+        AnimatedVisibility(visible = laptopBridge.isRunning || !laptopBridge.error.isNullOrBlank()) {
+            Surface(
+                color = DriftColors.IceWash.copy(alpha = 0.7f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (!laptopBridge.error.isNullOrBlank()) {
+                        Text(
+                            text = laptopBridge.error,
+                            color = DriftColors.BlueInk,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    } else if (!laptopBridge.url.isNullOrBlank() && !laptopBridge.pin.isNullOrBlank()) {
+                        Text(
+                            text = "Type this address into your computer's browser (same Wi-Fi):",
+                            color = DriftColors.InkBlack.copy(alpha = 0.7f),
+                            fontSize = 11.sp
+                        )
+                        Text(
+                            text = laptopBridge.url,
+                            color = DriftColors.InkBlack,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "PIN: ${laptopBridge.pin}",
+                                color = DriftColors.BlueInk,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 2.sp
                             )
                             Text(
-                                text = "Package: ${context.packageName}\nScope:   ${GoogleDriveApiClient.DRIVE_SCOPE}\nSHA-1:   $appSha1",
+                                text = "SHARE LINK",
                                 color = DriftColors.InkBlack,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.sp,
-                                lineHeight = 15.sp
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.8.sp,
+                                modifier = Modifier.clickable {
+                                    TranscriptExporter.sharePlainText(
+                                        context = context,
+                                        subject = "Drift Notes on Computer",
+                                        body = "Open Drift on your computer (same Wi-Fi)\nAddress: ${laptopBridge.url}\nPIN: ${laptopBridge.pin}",
+                                        chooserTitle = "Send link to computer"
+                                    )
+                                }
                             )
-                            OutlinedButton(
-                                onClick = {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("Drift APK SHA-1", appSha1))
-                                    copiedSha1Banner = true
-                                },
-                                border = BorderStroke(1.dp, DriftColors.BlueInk),
-                                shape = RoundedCornerShape(18.dp),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(34.dp)
-                            ) {
-                                Text(
-                                    text = if (copiedSha1Banner) "SHA-1 COPIED ✓" else "COPY SHA-1 FINGERPRINT",
-                                    color = DriftColors.BlueInk,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 0.7.sp
-                                )
-                            }
                         }
                     }
                 }
             }
         }
 
-        // Collapsible manual quick-save / local folder export options
+        // =========================================================================
+        // 5. MORE OPTIONS (Collapsed drawer for manual exports & power-user tools)
+        // =========================================================================
+        HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp, modifier = Modifier.padding(vertical = 6.dp))
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { showQuickShareTools = !showQuickShareTools }
+                .clickable { showMoreOptions = !showMoreOptions }
                 .padding(vertical = 6.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "MORE OPTIONS",
+                    color = DriftColors.BlueInk,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.2.sp
+                )
+                Text(
+                    text = "Manual file saves, phone backup folder, custom Google Sheet",
+                    color = DriftColors.InkBlack.copy(alpha = 0.6f),
+                    fontSize = 12.sp
+                )
+            }
             Text(
-                text = "Manual upload & local sync folder",
-                color = DriftColors.InkBlack.copy(alpha = 0.72f),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Text(
-                text = if (showQuickShareTools) "HIDE" else "SHOW",
+                text = if (showMoreOptions) "HIDE" else "SHOW",
                 color = DriftColors.BlueInk,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
@@ -695,8 +738,9 @@ fun SettingsScreen(
             )
         }
 
-        AnimatedVisibility(visible = showQuickShareTools) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        AnimatedVisibility(visible = showMoreOptions) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                // 5a. Save individual files manually
                 Surface(
                     color = DriftColors.CanvasWhite,
                     shape = RoundedCornerShape(12.dp),
@@ -708,11 +752,17 @@ fun SettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "1-TAP UPLOAD TO GOOGLE DRIVE APP",
+                            text = "SAVE INDIVIDUAL FILES MANUALLY",
                             color = DriftColors.BlueInk,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 1.sp
+                        )
+                        Text(
+                            text = "Send one spreadsheet or full text report directly to the Google Drive app on your phone.",
+                            color = DriftColors.InkBlack.copy(alpha = 0.7f),
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -728,7 +778,7 @@ fun SettingsScreen(
                                     .height(36.dp)
                             ) {
                                 Text(
-                                    text = "MEETINGS CSV",
+                                    text = "MEETINGS LIST",
                                     color = DriftColors.InkBlack,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold
@@ -744,7 +794,7 @@ fun SettingsScreen(
                                     .height(36.dp)
                             ) {
                                 Text(
-                                    text = "TASKS CSV",
+                                    text = "TO-DO LIST",
                                     color = DriftColors.InkBlack,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold
@@ -761,7 +811,7 @@ fun SettingsScreen(
                                 .height(34.dp)
                         ) {
                             Text(
-                                text = "UPLOAD FULL REPORT (.TXT)",
+                                text = "SAVE FULL REPORT (.TXT)",
                                 color = DriftColors.BlueInk,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold
@@ -770,6 +820,7 @@ fun SettingsScreen(
                     }
                 }
 
+                // 5b. Save a copy to a phone folder
                 Surface(
                     color = DriftColors.CanvasWhite,
                     shape = RoundedCornerShape(12.dp),
@@ -781,11 +832,17 @@ fun SettingsScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = "LOCAL AUTO-EXPORT FOLDER",
+                            text = "SAVE A COPY TO A PHONE FOLDER",
                             color = DriftColors.BlueInk,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             letterSpacing = 1.sp
+                        )
+                        Text(
+                            text = "Keep an extra offline copy of your meetings list, to-do list, and full report in any folder on this phone.",
+                            color = DriftColors.InkBlack.copy(alpha = 0.7f),
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp
                         )
                         if (settings.autoExportFolderUri.isBlank()) {
                             OutlinedButton(
@@ -824,7 +881,7 @@ fun SettingsScreen(
                                         .weight(1.2f)
                                         .height(34.dp)
                                 ) {
-                                    Text("SYNC NOW", color = DriftColors.InkBlack, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                    Text("UPDATE NOW", color = DriftColors.InkBlack, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                                 }
                                 OutlinedButton(
                                     onClick = onPickAutoExportFolder,
@@ -846,7 +903,7 @@ fun SettingsScreen(
                                         .weight(0.9f)
                                         .height(34.dp)
                                 ) {
-                                    Text("CLEAR", color = DriftColors.InkBlack.copy(alpha = 0.65f), fontSize = 10.sp)
+                                    Text("REMOVE", color = DriftColors.InkBlack.copy(alpha = 0.65f), fontSize = 10.sp)
                                 }
                             }
                         }
@@ -859,260 +916,309 @@ fun SettingsScreen(
                         }
                     }
                 }
-            }
-        }
 
-        // Collapsible Advanced: Live Background Google Sheets Sync (Apps Script)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { showAdvancedSheetsSync = !showAdvancedSheetsSync }
-                .padding(vertical = 6.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "Advanced: Live background Sheets sync",
-                color = DriftColors.InkBlack.copy(alpha = 0.72f),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium
-            )
-            Text(
-                text = if (showAdvancedSheetsSync) "HIDE" else "SETUP",
-                color = DriftColors.BlueInk,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.7.sp
-            )
-        }
-
-        AnimatedVisibility(visible = showAdvancedSheetsSync) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                HelpToggleRow(
-                    helpKey = "sheets_sync",
-                    openHelpKey = openHelpKey,
-                    onToggleHelp = ::toggleHelp,
-                    title = "Enable Apps Script live sync",
-                    helpText = "Optional hands-free webhook that appends rows to a Google Sheet & creates Google Docs automatically in the background.",
-                    checked = settings.cloudSyncEnabled,
-                    onCheckedChange = { v -> onUpdateSettings { it.copy(cloudSyncEnabled = v) } }
-                )
-
-                AnimatedVisibility(visible = settings.cloudSyncEnabled) {
-                    val webhookErr = InputValidator.validateWebhookError(settings.cloudSyncWebhookUrl)
-                    val webhookValid = InputValidator.isValidHttpsWebhookUrl(settings.cloudSyncWebhookUrl)
-
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Surface(
-                            color = DriftColors.IceWash.copy(alpha = 0.55f),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth()
+                // 5c. Custom Google Sheet (Advanced / Apps Script)
+                Surface(
+                    color = DriftColors.CanvasWhite,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, DriftColors.Hairline),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showCustomSheetsSetup = !showCustomSheetsSetup },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Column(
-                                modifier = Modifier.padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = "APPS SCRIPT SETUP (OPTIONAL)",
-                                    color = DriftColors.BlueInk,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 1.sp
-                                )
-                                Text(
-                                    text = "1. On your laptop open sheets.new → Extensions → Apps Script.\n" +
-                                        "2. Paste the Drift script → Deploy → New deployment → Web app (Execute as: Me, Access: Anyone).\n" +
-                                        "3. Paste the Web App URL below and tap TEST.",
-                                    color = DriftColors.InkBlack.copy(alpha = 0.8f),
-                                    fontSize = 12.sp,
-                                    lineHeight = 17.sp
-                                )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            val script = GoogleWorkspaceSetup.buildAppsScript(settings.cloudSyncSecret)
-                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            cm.setPrimaryClip(ClipData.newPlainText("Drift Google Apps Script", script))
-                                            copiedScriptBanner = true
-                                        },
-                                        border = BorderStroke(1.dp, DriftColors.InkBlack),
-                                        shape = RoundedCornerShape(20.dp),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(34.dp)
-                                    ) {
-                                        Text(
-                                            text = if (copiedScriptBanner) "SCRIPT COPIED ✓" else "COPY SCRIPT",
-                                            color = DriftColors.InkBlack,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            letterSpacing = 0.7.sp
-                                        )
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            val script = GoogleWorkspaceSetup.buildAppsScript(settings.cloudSyncSecret)
-                                            TranscriptExporter.sharePlainText(
-                                                context = context,
-                                                subject = "Drift Google Workspace Hub Script",
-                                                body = "Paste into sheets.new -> Extensions -> Apps Script -> Deploy as Web App:\n\n$script",
-                                                chooserTitle = "Send setup script to laptop"
-                                            )
-                                        },
-                                        border = BorderStroke(1.dp, DriftColors.BlueInk),
-                                        shape = RoundedCornerShape(20.dp),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(34.dp)
-                                    ) {
-                                        Text(
-                                            text = "SEND TO LAPTOP",
-                                            color = DriftColors.BlueInk,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            letterSpacing = 0.7.sp
-                                        )
-                                    }
-                                }
-                            }
+                            Text(
+                                text = "CONNECT A CUSTOM GOOGLE SHEET (ADVANCED)",
+                                color = DriftColors.BlueInk,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.9.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = if (showCustomSheetsSetup) "HIDE" else "SETUP",
+                                color = DriftColors.BlueInk,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
 
-                        HelpToggleRow(
-                            helpKey = "sync_power",
-                            openHelpKey = openHelpKey,
-                            onToggleHelp = ::toggleHelp,
-                            title = "Require power to sync",
-                            helpText = "OFF (default) syncs on battery whenever network rules are met. Turn ON to wait until plugged in.",
-                            checked = settings.syncRequireCharging,
-                            onCheckedChange = { v -> onUpdateSettings { it.copy(syncRequireCharging = v) } }
-                        )
+                        AnimatedVisibility(visible = showCustomSheetsSetup) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                HelpToggleRow(
+                                    helpKey = "sheets_sync",
+                                    openHelpKey = openHelpKey,
+                                    onToggleHelp = ::toggleHelp,
+                                    title = "Turn on live Google Sheet sync",
+                                    helpText = "Optional power-user feature that automatically adds rows into a custom Google Sheet and creates Google Docs using a small script.",
+                                    checked = settings.cloudSyncEnabled,
+                                    onCheckedChange = { v -> onUpdateSettings { it.copy(cloudSyncEnabled = v) } }
+                                )
 
-                        HelpToggleRow(
-                            helpKey = "sync_wifi",
-                            openHelpKey = openHelpKey,
-                            onToggleHelp = ::toggleHelp,
-                            title = "Sync on Wi-Fi only",
-                            helpText = "ON (default) waits for Wi-Fi before uploading to Google Workspace. Turn OFF to also sync on cellular data.",
-                            checked = settings.syncWifiOnly,
-                            onCheckedChange = { v -> onUpdateSettings { it.copy(syncWifiOnly = v) } }
-                        )
+                                AnimatedVisibility(visible = settings.cloudSyncEnabled) {
+                                    val webhookErr = InputValidator.validateWebhookError(settings.cloudSyncWebhookUrl)
+                                    val webhookValid = InputValidator.isValidHttpsWebhookUrl(settings.cloudSyncWebhookUrl)
 
-                        OutlinedTextField(
-                            value = settings.cloudSyncWebhookUrl,
-                            onValueChange = { url ->
-                                webhookTestResult = null
-                                onUpdateSettings { it.copy(cloudSyncWebhookUrl = url.trim()) }
-                            },
-                            label = { Text("Google Web App URL", fontSize = 12.sp) },
-                            placeholder = { Text("https://script.google.com/macros/s/.../exec", fontSize = 12.sp) },
-                            singleLine = true,
-                            isError = webhookErr != null,
-                            supportingText = webhookErr?.let { err -> { Text(err, fontSize = 11.sp) } },
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = DriftColors.InkBlack,
-                                unfocusedBorderColor = DriftColors.Hairline
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        OutlinedTextField(
-                            value = settings.cloudSyncSecret,
-                            onValueChange = { sec ->
-                                copiedScriptBanner = false
-                                webhookTestResult = null
-                                onUpdateSettings { it.copy(cloudSyncSecret = sec.trim()) }
-                            },
-                            label = { Text("Secret (optional, auto-embedded in script)", fontSize = 12.sp) },
-                            singleLine = true,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = DriftColors.InkBlack,
-                                unfocusedBorderColor = DriftColors.Hairline
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        if (settings.cloudSyncWebhookUrl.isNotBlank()) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        if (isTestingWebhook) return@OutlinedButton
-                                        isTestingWebhook = true
-                                        webhookTestResult = null
-                                        scope.launch {
-                                            webhookTestResult = CloudSyncWorker.testConnection(
-                                                settings.cloudSyncWebhookUrl,
-                                                settings.cloudSyncSecret
-                                            )
-                                            isTestingWebhook = false
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Surface(
+                                            color = DriftColors.IceWash.copy(alpha = 0.55f),
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = "SETUP STEPS",
+                                                    color = DriftColors.BlueInk,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    letterSpacing = 1.sp
+                                                )
+                                                Text(
+                                                    text = "1. On your computer open sheets.new → Extensions → Apps Script.\n" +
+                                                        "2. Paste the Drift script → Deploy → New deployment → Web app (Execute as: Me, Access: Anyone).\n" +
+                                                        "3. Paste the Web App link below and tap TEST.",
+                                                    color = DriftColors.InkBlack.copy(alpha = 0.8f),
+                                                    fontSize = 12.sp,
+                                                    lineHeight = 17.sp
+                                                )
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            val script = GoogleWorkspaceSetup.buildAppsScript(settings.cloudSyncSecret)
+                                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                            cm.setPrimaryClip(ClipData.newPlainText("Drift Google Apps Script", script))
+                                                            copiedScriptBanner = true
+                                                        },
+                                                        border = BorderStroke(1.dp, DriftColors.InkBlack),
+                                                        shape = RoundedCornerShape(20.dp),
+                                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .height(34.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = if (copiedScriptBanner) "SCRIPT COPIED ✓" else "COPY SCRIPT",
+                                                            color = DriftColors.InkBlack,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            letterSpacing = 0.7.sp
+                                                        )
+                                                    }
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            val script = GoogleWorkspaceSetup.buildAppsScript(settings.cloudSyncSecret)
+                                                            TranscriptExporter.sharePlainText(
+                                                                context = context,
+                                                                subject = "Drift Google Sheet Script",
+                                                                body = "Paste into sheets.new -> Extensions -> Apps Script -> Deploy as Web App:\n\n$script",
+                                                                chooserTitle = "Send setup script to computer"
+                                                            )
+                                                        },
+                                                        border = BorderStroke(1.dp, DriftColors.BlueInk),
+                                                        shape = RoundedCornerShape(20.dp),
+                                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .height(34.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "SEND TO COMPUTER",
+                                                            color = DriftColors.BlueInk,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            letterSpacing = 0.7.sp
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
-                                    },
-                                    enabled = webhookValid && !isTestingWebhook,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (webhookValid) DriftColors.BlueInk else DriftColors.Hairline
-                                    ),
-                                    shape = RoundedCornerShape(24.dp),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(38.dp)
-                                ) {
-                                    Text(
-                                        text = if (isTestingWebhook) "TESTING..." else "TEST",
-                                        color = if (webhookValid) DriftColors.BlueInk else DriftColors.InkBlack.copy(alpha = 0.35f),
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        letterSpacing = 0.9.sp
-                                    )
-                                }
 
-                                Button(
-                                    onClick = onSyncNow,
-                                    enabled = webhookValid,
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = DriftColors.InkBlack,
-                                        contentColor = DriftColors.CanvasWhite
-                                    ),
-                                    shape = RoundedCornerShape(24.dp),
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                                    modifier = Modifier
-                                        .weight(1.4f)
-                                        .height(38.dp)
-                                ) {
-                                    Text(
-                                        text = if (pendingSyncCount > 0) "SYNC $pendingSyncCount NOW" else "SYNC NOW",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        letterSpacing = 0.9.sp
-                                    )
-                                }
-                            }
-                        }
+                                        HelpToggleRow(
+                                            helpKey = "sync_power",
+                                            openHelpKey = openHelpKey,
+                                            onToggleHelp = ::toggleHelp,
+                                            title = "Only sync sheet when plugged in",
+                                            helpText = "Leave OFF to update on battery. Turn ON to wait until your phone is charging.",
+                                            checked = settings.syncRequireCharging,
+                                            onCheckedChange = { v -> onUpdateSettings { it.copy(syncRequireCharging = v) } }
+                                        )
 
-                        webhookTestResult?.let { res ->
-                            Surface(
-                                color = if (res.ok) DriftColors.IceWash else DriftColors.Hairline.copy(alpha = 0.6f),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = if (res.ok) "✓ ${res.message}" else "✗ ${res.message}",
-                                    color = if (res.ok) DriftColors.BlueInk else DriftColors.InkBlack,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                                )
+                                        HelpToggleRow(
+                                            helpKey = "sync_wifi",
+                                            openHelpKey = openHelpKey,
+                                            onToggleHelp = ::toggleHelp,
+                                            title = "Only sync sheet on Wi-Fi",
+                                            helpText = "Leave ON to wait for Wi-Fi. Turn OFF to allow updates over cellular data too.",
+                                            checked = settings.syncWifiOnly,
+                                            onCheckedChange = { v -> onUpdateSettings { it.copy(syncWifiOnly = v) } }
+                                        )
+
+                                        OutlinedTextField(
+                                            value = settings.cloudSyncWebhookUrl,
+                                            onValueChange = { url ->
+                                                webhookTestResult = null
+                                                onUpdateSettings { it.copy(cloudSyncWebhookUrl = url.trim()) }
+                                            },
+                                            label = { Text("Google Web App link", fontSize = 12.sp) },
+                                            placeholder = { Text("https://script.google.com/macros/s/.../exec", fontSize = 12.sp) },
+                                            singleLine = true,
+                                            isError = webhookErr != null,
+                                            supportingText = webhookErr?.let { err -> { Text(err, fontSize = 11.sp) } },
+                                            colors = OutlinedTextFieldDefaults.colors(
+                                                focusedBorderColor = DriftColors.InkBlack,
+                                                unfocusedBorderColor = DriftColors.Hairline
+                                            ),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+
+                                        OutlinedTextField(
+                                            value = settings.cloudSyncSecret,
+                                            onValueChange = { sec ->
+                                                copiedScriptBanner = false
+                                                webhookTestResult = null
+                                                onUpdateSettings { it.copy(cloudSyncSecret = sec.trim()) }
+                                            },
+                                            label = { Text("Optional passphrase (included in script)", fontSize = 12.sp) },
+                                            singleLine = true,
+                                            colors = OutlinedTextFieldDefaults.colors(
+                                                focusedBorderColor = DriftColors.InkBlack,
+                                                unfocusedBorderColor = DriftColors.Hairline
+                                            ),
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+
+                                        if (settings.cloudSyncWebhookUrl.isNotBlank()) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        if (isTestingWebhook) return@OutlinedButton
+                                                        isTestingWebhook = true
+                                                        webhookTestResult = null
+                                                        scope.launch {
+                                                            webhookTestResult = CloudSyncWorker.testConnection(
+                                                                settings.cloudSyncWebhookUrl,
+                                                                settings.cloudSyncSecret
+                                                            )
+                                                            isTestingWebhook = false
+                                                        }
+                                                    },
+                                                    enabled = webhookValid && !isTestingWebhook,
+                                                    border = BorderStroke(
+                                                        1.dp,
+                                                        if (webhookValid) DriftColors.BlueInk else DriftColors.Hairline
+                                                    ),
+                                                    shape = RoundedCornerShape(24.dp),
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .height(38.dp)
+                                                ) {
+                                                    Text(
+                                                        text = if (isTestingWebhook) "TESTING..." else "TEST",
+                                                        color = if (webhookValid) DriftColors.BlueInk else DriftColors.InkBlack.copy(alpha = 0.35f),
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        letterSpacing = 0.9.sp
+                                                    )
+                                                }
+
+                                                Button(
+                                                    onClick = onSyncNow,
+                                                    enabled = webhookValid,
+                                                    colors = ButtonDefaults.buttonColors(
+                                                        containerColor = DriftColors.InkBlack,
+                                                        contentColor = DriftColors.CanvasWhite
+                                                    ),
+                                                    shape = RoundedCornerShape(24.dp),
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                                    modifier = Modifier
+                                                        .weight(1.4f)
+                                                        .height(38.dp)
+                                                ) {
+                                                    Text(
+                                                        text = if (pendingSyncCount > 0) "SYNC $pendingSyncCount NOW" else "SYNC NOW",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        letterSpacing = 0.9.sp
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        webhookTestResult?.let { res ->
+                                            Surface(
+                                                color = if (res.ok) DriftColors.IceWash else DriftColors.Hairline.copy(alpha = 0.6f),
+                                                shape = RoundedCornerShape(8.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(
+                                                    text = if (res.ok) "✓ ${res.message}" else "✗ ${res.message}",
+                                                    color = if (res.ok) DriftColors.BlueInk else DriftColors.InkBlack,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
+                }
+
+                // 5d. Developer / Publisher Google Sign-In Troubleshooting Info
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showDeveloperSetupInfo = !showDeveloperSetupInfo }
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Developer setup info (SHA-1)",
+                        color = DriftColors.InkBlack.copy(alpha = 0.6f),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = if (showDeveloperSetupInfo) "HIDE" else "SHOW",
+                        color = DriftColors.BlueInk,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.6.sp
+                    )
+                }
+
+                AnimatedVisibility(visible = showDeveloperSetupInfo) {
+                    OAuthDeveloperSetupCard(
+                        packageName = context.packageName,
+                        appSha1 = appSha1,
+                        copiedSha1Banner = copiedSha1Banner,
+                        onCopySha1 = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("Drift APK SHA-1", appSha1))
+                            copiedSha1Banner = true
+                        }
+                    )
                 }
             }
         }
@@ -1120,12 +1226,74 @@ fun SettingsScreen(
         Spacer(Modifier.height(14.dp))
         HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp)
         Text(
-            text = "Drift v${BuildConfig.VERSION_NAME} · Pending: $pendingChargeCount · Freed: ${formatFreed(totalBytesFreed)}",
+            text = "Drift v${BuildConfig.VERSION_NAME} · Waiting for text: $pendingChargeCount · Space freed: ${formatFreed(totalBytesFreed)}",
             color = DriftColors.InkBlack.copy(alpha = 0.45f),
             fontFamily = FontFamily.Monospace,
             fontSize = 11.sp,
             modifier = Modifier.padding(top = 6.dp, bottom = 12.dp)
         )
+    }
+}
+
+@Composable
+private fun OAuthDeveloperSetupCard(
+    packageName: String,
+    appSha1: String,
+    copiedSha1Banner: Boolean,
+    onCopySha1: () -> Unit
+) {
+    Surface(
+        color = DriftColors.CanvasWhite,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, DriftColors.BlueInk.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = "APP PUBLISHER GOOGLE OAUTH SETUP",
+                color = DriftColors.BlueInk,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp
+            )
+            Text(
+                text = "Set up once in console.cloud.google.com (no billing; works for all public users):\n" +
+                    "1. APIs & Services → Library → Enable Google Drive API.\n" +
+                    "2. Google Auth Platform → Audience → External → Publish App (or add your email under Test users).\n" +
+                    "3. Google Auth Platform → Data Access → Add non-sensitive scope drive.file.\n" +
+                    "4. Google Auth Platform → Clients → Create Client → Android with package & SHA-1 below (wait 2–5 min):",
+                color = DriftColors.InkBlack.copy(alpha = 0.82f),
+                fontSize = 11.sp,
+                lineHeight = 16.sp
+            )
+            Text(
+                text = "Package: $packageName\nScope:   ${GoogleDriveApiClient.DRIVE_SCOPE}\nSHA-1:   $appSha1",
+                color = DriftColors.InkBlack,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.sp,
+                lineHeight = 15.sp
+            )
+            OutlinedButton(
+                onClick = onCopySha1,
+                border = BorderStroke(1.dp, DriftColors.BlueInk),
+                shape = RoundedCornerShape(18.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(34.dp)
+            ) {
+                Text(
+                    text = if (copiedSha1Banner) "SHA-1 COPIED ✓" else "COPY SHA-1 FINGERPRINT",
+                    color = DriftColors.BlueInk,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.7.sp
+                )
+            }
+        }
     }
 }
 

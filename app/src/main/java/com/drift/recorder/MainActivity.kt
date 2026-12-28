@@ -3,11 +3,14 @@ package com.drift.recorder
 import android.Manifest
 import android.accounts.AccountManager
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -72,7 +75,10 @@ import com.drift.recorder.data.InputValidator
 import com.drift.recorder.data.RecordingEntity
 import com.drift.recorder.data.SyncStatus
 import com.drift.recorder.security.CryptoAudioStore
+import com.drift.recorder.sync.AiHandoffContext
+import com.drift.recorder.sync.AiHandoffGuideGenerator
 import com.drift.recorder.sync.CloudSyncWorker
+import com.drift.recorder.sync.DriveMasterFileIds
 import com.drift.recorder.sync.GoogleDriveApiClient
 import com.drift.recorder.sync.GoogleDriveExporter
 import com.drift.recorder.sync.GoogleDriveSyncWorker
@@ -342,14 +348,18 @@ class MainActivity : ComponentActivity() {
                     it.copy(
                         driveAccountEmail = resolvedEmail,
                         driveFolderId = if (switchedAccount) "" else it.driveFolderId,
-                        driveFolderPath = if (switchedAccount) "" else it.driveFolderPath
+                        driveFolderPath = if (switchedAccount) "" else it.driveFolderPath,
+                        driveMeetingsFileId = if (switchedAccount) "" else it.driveMeetingsFileId,
+                        driveActionsFileId = if (switchedAccount) "" else it.driveActionsFileId,
+                        driveReportFileId = if (switchedAccount) "" else it.driveReportFileId,
+                        driveGuideFileId = if (switchedAccount) "" else it.driveGuideFileId
                     )
                 }
 
                 when (action) {
                     PendingDriveAction.PICK_FOLDER -> {
                         driveSyncBusyFlow.value = false
-                        driveStatusFlow.value = "Choose a Google Drive folder for synced files"
+                        driveStatusFlow.value = "Choose a Google Drive folder for your notes"
                         drivePickerSessionFlow.value = DrivePickerSession(
                             accountEmail = resolvedEmail,
                             accessToken = accessToken
@@ -385,16 +395,78 @@ class MainActivity : ComponentActivity() {
         folderPath: String
     ) {
         driveSyncBusyFlow.value = true
-        driveStatusFlow.value = "Syncing meetings to ${folderPath.ifBlank { GoogleDriveApiClient.ROOT_FOLDER_NAME }}..."
+        driveStatusFlow.value = "Syncing notes & AI Setup Guide to ${folderPath.ifBlank { GoogleDriveApiClient.ROOT_FOLDER_NAME }}..."
         lifecycleScope.launch {
+            val accountEmail = settingsStore.current.driveAccountEmail
             val report = GoogleDriveApiClient.syncAllToDriveFolder(
                 context = this@MainActivity,
                 accessToken = accessToken,
                 folderId = folderId,
-                folderPath = folderPath
+                folderPath = folderPath,
+                accountEmail = accountEmail
             )
+            if (report.ok) {
+                settingsStore.update { cur ->
+                    if (cur.driveFolderId == folderId) {
+                        cur.copy(
+                            driveMeetingsFileId = report.masterFileIds.meetingsCsvId,
+                            driveActionsFileId = report.masterFileIds.actionItemsCsvId,
+                            driveReportFileId = report.masterFileIds.fieldReportTxtId,
+                            driveGuideFileId = report.masterFileIds.guideFileId
+                        )
+                    } else {
+                        cur
+                    }
+                }
+            }
             driveSyncBusyFlow.value = false
             driveStatusFlow.value = if (report.ok) "✓ ${report.message}" else "✗ ${report.message}"
+        }
+    }
+
+    private fun openAiGuideInDrive() {
+        val current = settingsStore.current
+        if (!current.isDriveLocationReady) return
+        val url = AiHandoffGuideGenerator.buildFileUrl(current.driveGuideFileId)
+            ?: AiHandoffGuideGenerator.buildFolderUrl(current.driveFolderId)
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.onFailure {
+            driveStatusFlow.value = "Could not open Google Drive link on this device"
+        }
+    }
+
+    private fun copyAiGuideToClipboard(onCopied: () -> Unit) {
+        val current = settingsStore.current
+        if (!current.isDriveLocationReady) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            val dao = db.dao()
+            val recs = dao.getAllRecordingsOnce()
+            val sumsById = dao.getAllSummariesOnce().associateBy { it.recordingId }
+            val actsByRec = dao.getAllActionItemsOnce().groupBy { it.recordingId }
+            val segsByRec = recs.associate { it.id to dao.getSegmentsOnce(it.id) }
+            val guideText = AiHandoffGuideGenerator.generate(
+                AiHandoffContext(
+                    accountEmail = current.driveAccountEmail,
+                    folderId = current.driveFolderId,
+                    folderPath = current.driveFolderPath,
+                    masterFileIds = DriveMasterFileIds(
+                        meetingsCsvId = current.driveMeetingsFileId,
+                        actionItemsCsvId = current.driveActionsFileId,
+                        fieldReportTxtId = current.driveReportFileId,
+                        guideFileId = current.driveGuideFileId
+                    ),
+                    recordings = recs,
+                    summariesById = sumsById,
+                    actionsByRecordingId = actsByRec,
+                    segmentsByRecordingId = segsByRec
+                )
+            )
+            withContext(Dispatchers.Main) {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("Drift AI Setup Guide", guideText))
+                onCopied()
+            }
         }
     }
 
@@ -637,10 +709,15 @@ class MainActivity : ComponentActivity() {
                 },
                 onFolderSelected = { folderId, folderPath ->
                     drivePickerSessionFlow.value = null
+                    val changedFolder = settingsStore.current.driveFolderId != folderId
                     settingsStore.update {
                         it.copy(
                             driveFolderId = folderId,
-                            driveFolderPath = folderPath
+                            driveFolderPath = folderPath,
+                            driveMeetingsFileId = if (changedFolder) "" else it.driveMeetingsFileId,
+                            driveActionsFileId = if (changedFolder) "" else it.driveActionsFileId,
+                            driveReportFileId = if (changedFolder) "" else it.driveReportFileId,
+                            driveGuideFileId = if (changedFolder) "" else it.driveGuideFileId
                         )
                     }
                     syncToDriveWithToken(
@@ -966,12 +1043,18 @@ class MainActivity : ComponentActivity() {
                                 authorizeGoogleDrive(current.driveAccountEmail, PendingDriveAction.SYNC_NOW)
                             }
                         },
+                        onOpenAiGuideInDrive = ::openAiGuideInDrive,
+                        onCopyAiGuide = ::copyAiGuideToClipboard,
                         onDisconnectGoogleDrive = {
                             settingsStore.update {
                                 it.copy(
                                     driveAccountEmail = "",
                                     driveFolderId = "",
-                                    driveFolderPath = ""
+                                    driveFolderPath = "",
+                                    driveMeetingsFileId = "",
+                                    driveActionsFileId = "",
+                                    driveReportFileId = "",
+                                    driveGuideFileId = ""
                                 )
                             }
                             driveStatusFlow.value = "Disconnected from Google Drive"
