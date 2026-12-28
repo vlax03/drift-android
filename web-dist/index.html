@@ -3,50 +3,88 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Drift for Android</title>
+  <title>Drift — Private On-Device Audio Recorder &amp; Transcriber for Android</title>
+  <meta name="description" content="Drift is a 100% local, privacy-first Android app for audio recording, on-device speech-to-text transcription, local meeting summaries, and optional Google Drive sync." />
   <style>
-    :root { --bg: #fff; --ink: #0a0a0a; --ice: #dff0ff; --blue: #7cc4fa; --line: #e6e6e6; }
-    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
-    body { margin: 0; background: var(--bg); color: var(--ink); display: grid; place-items: center; min-height: 100svh; padding: 24px; }
-    main { max-width: 400px; width: 100%; text-align: center; }
-    .pill { display: inline-block; background: var(--ice); color: var(--ink); font-size: 12px; font-weight: 600; letter-spacing: 1px; padding: 6px 14px; border-radius: 99px; }
-    h1 { font-size: 36px; letter-spacing: -1px; margin: 18px 0 10px; }
-    p { color: #444; line-height: 1.5; margin: 0 0 28px; font-size: 15px; }
-    a.btn { display: block; background: var(--ink); color: var(--bg); text-decoration: none; padding: 16px 24px; border-radius: 99px; font-weight: 600; font-size: 14px; letter-spacing: 1px; }
-    .meta { margin-top: 14px; font-size: 12px; color: #666; font-family: ui-monospace, monospace; }
-    .steps { margin-top: 32px; padding-top: 20px; border-top: 1px solid var(--line); text-align: left; font-size: 13px; color: #333; }
-    .steps li { margin-bottom: 8px; }
+    :root { --bg: #fff; --ink: #0a0a0a; --muted: #4a4a4a; --ice: #dff0ff; --blue: #2b6cb0; --line: #e6e6e6; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--ink); display: grid; place-items: center; min-height: 100svh; padding: 32px 20px; }
+    main { max-width: 560px; width: 100%; }
+    header { text-align: center; }
+    .pill { display: inline-block; background: var(--ice); color: var(--blue); font-size: 11px; font-weight: 700; letter-spacing: 1px; padding: 6px 14px; border-radius: 99px; }
+    h1 { font-size: 40px; letter-spacing: -1.2px; margin: 16px 0 10px; }
+    .lead { color: var(--muted); line-height: 1.6; margin: 0 auto 24px; font-size: 15px; max-width: 460px; }
+    a.btn { display: block; max-width: 340px; margin: 0 auto; background: var(--ink); color: var(--bg); text-decoration: none; padding: 15px 24px; border-radius: 99px; font-weight: 700; font-size: 13px; letter-spacing: 1px; text-align: center; }
+    a.btn:hover { opacity: 0.9; }
+    .meta { margin-top: 12px; font-size: 12px; color: #666; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; text-align: center; }
+    section { margin-top: 28px; padding-top: 20px; border-top: 1px solid var(--line); }
+    h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 1.2px; color: var(--blue); margin: 0 0 12px; }
+    ul.features { margin: 0; padding-left: 18px; color: #222; font-size: 14px; line-height: 1.65; }
+    ul.features li { margin-bottom: 6px; }
+    ol.steps { margin: 0; padding-left: 18px; color: #333; font-size: 14px; line-height: 1.6; }
+    ol.steps li { margin-bottom: 8px; }
+    .notice { background: var(--ice); border-radius: 10px; padding: 12px 14px; font-size: 13px; line-height: 1.55; color: #1a202c; margin-top: 16px; }
+    footer { margin-top: 32px; padding-top: 18px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 16px; justify-content: center; font-size: 13px; }
+    footer a { color: var(--blue); text-decoration: none; font-weight: 600; }
+    footer a:hover { text-decoration: underline; }
+    .disclaimer { margin-top: 14px; text-align: center; font-size: 12px; color: #666; line-height: 1.5; }
   </style>
 </head>
 <body>
   <main>
-    <span class="pill">ANDROID 10+ &middot; 100% LOCAL</span>
-    <h1>Drift</h1>
-    <p>Private, offline audio recording, live transcription, and translation. No accounts, no cloud servers.</p>
-    <a id="dl" class="btn" href="#">DOWNLOAD APK</a>
-    <div id="meta" class="meta">Checking latest release...</div>
-    <ol class="steps">
-      <li>Tap <strong>Download APK</strong> above.</li>
-      <li>Open the downloaded file from your notification bar.</li>
-      <li>If prompted, allow installs from your browser once&mdash;future updates install right inside Drift.</li>
-    </ol>
+    <header>
+      <span class="pill">ANDROID 10+ &middot; 100% ON-DEVICE</span>
+      <h1>Drift</h1>
+      <p class="lead">
+        Private, offline Android audio recording, on-device speech-to-text transcription, local meeting summaries, and optional direct backup to your own Google Drive folder. No developer servers, no tracking, no subscriptions.
+      </p>
+      <a id="dl" class="btn" href="https://github.com/vlax03/drift-android/releases/latest">DOWNLOAD LATEST APK</a>
+      <div id="meta" class="meta">Android 10+ &middot; arm64-v8a &middot; Offline-ready</div>
+    </header>
+
+    <section>
+      <h2>What Drift Does</h2>
+      <ul class="features">
+        <li><strong>Local Audio Capture:</strong> Records in-person conversations using your phone microphone, wired headset, USB-C mic, or Bluetooth earbuds and encrypts audio locally on your device.</li>
+        <li><strong>On-Device Transcription &amp; Summaries:</strong> Converts audio into speaker-labeled text, summaries, and action items entirely on your phone without sending audio to cloud servers.</li>
+        <li><strong>Optional Google Drive Sync (<code>drive.file</code> scope only):</strong> When you choose to connect Google Drive, Drift saves your exported transcripts, CSV tables, and an AI Setup Guide (<code>00_DRIFT_AI_INSTRUCTIONS.md</code>) directly into a Drift folder you create in your own Google Drive. Drift never accesses your unrelated Drive files.</li>
+      </ul>
+      <div class="notice">
+        <strong>Use at Your Own Risk &amp; Recording Laws:</strong> Drift is provided &ldquo;AS IS&rdquo; without warranties. You are solely responsible for following all local, state, and federal recording consent laws before recording anyone. See the <a href="./terms.html">Terms of Service</a> and <a href="./privacy.html">Privacy Policy</a> before use.
+      </div>
+    </section>
+
+    <section>
+      <h2>How to Install</h2>
+      <ol class="steps">
+        <li>Tap <strong>Download Latest APK</strong> above on your Android device.</li>
+        <li>Open the downloaded <code>.apk</code> file from your notifications or Downloads folder.</li>
+        <li>If prompted by Android, allow installs from your browser once.</li>
+      </ol>
+    </section>
+
+    <footer>
+      <a href="./privacy.html">Privacy Policy</a>
+      <a href="./terms.html">Terms of Service</a>
+      <a href="https://github.com/vlax03/drift-android">GitHub Repository</a>
+      <a href="https://github.com/vlax03/drift-android/releases">Releases</a>
+    </footer>
+    <p class="disclaimer">
+      Drift for Android &middot; Provided strictly on a use-at-your-own-risk basis.
+    </p>
   </main>
   <script>
-    fetch('/version.json', { cache: 'no-store' })
-      .then(r => r.json())
-      .then(v => {
-        if (!v.apkUrl || !v.apkUrl.endsWith('.apk')) {
-          throw new Error('Invalid APK URL');
-        }
-        const dl = document.getElementById('dl');
-        const filename = v.apkUrl.split('/').pop() || 'drift.apk';
+    fetch('./version.json', { cache: 'no-store' })
+      .then(function (r) { return r.json(); })
+      .then(function (v) {
+        if (!v.apkUrl || !v.apkUrl.endsWith('.apk')) return;
+        var dl = document.getElementById('dl');
+        var filename = v.apkUrl.split('/').pop() || 'drift.apk';
         dl.href = v.apkUrl;
         dl.setAttribute('download', filename);
-        document.getElementById('meta').textContent = `${filename} · v${v.versionName} · arm64-v8a`;
+        document.getElementById('meta').textContent = filename + ' · v' + v.versionName + ' · arm64-v8a';
       })
-      .catch(() => {
-        document.getElementById('meta').textContent = 'First release coming soon';
-      });
+      .catch(function () {});
   </script>
 </body>
 </html>
