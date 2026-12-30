@@ -1,7 +1,7 @@
 {
-  "versionCode": 507,
-  "versionName": "0.5.7",
-  "apkUrl": "https://github.com/vlax03/drift-android/releases/download/v0.5.7/drift-v0.5.7-mvp.apk",
-  "sha256": "0a0d1afe14be397ac2e7b5e7a183c974514f932c9fd5960eabb1672ea4371129",
-  "notes": "Auto-synced AI Setup Guide (00_DRIFT_AI_INSTRUCTIONS.md) in Google Drive plus redesigned plain-English Settings."
+  "versionCode": 508,
+  "versionName": "0.5.8",
+  "apkUrl": "https://github.com/vlax03/drift-android/releases/download/v0.5.8/drift-v0.5.8-mvp.apk",
+  "sha256": "e64d5b7b2f44a572dd8ad1193537683986bc2eee813038921abb6741b2658b81",
+  "notes": "Locks app during model downloads, fixes long-recording transcription & auto-unsticks stalled recordings on in-place upgrade, and adds privacy-safe diagnostics logging."
 }
