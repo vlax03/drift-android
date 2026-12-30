@@ -354,7 +354,8 @@ object GoogleDriveApiClient {
         accessToken: String,
         folderId: String,
         folderPath: String,
-        accountEmail: String = ""
+        accountEmail: String = "",
+        forceFullSync: Boolean = false
     ): DriveSyncReport = withContext(Dispatchers.IO) {
         if (folderId.isBlank()) {
             return@withContext DriveSyncReport(
@@ -368,7 +369,7 @@ object GoogleDriveApiClient {
             val sumsById = dao.getAllSummariesOnce().associateBy { it.recordingId }
             val allActs = dao.getAllActionItemsOnce()
             val actsByRec = allActs.groupBy { it.recordingId }
-            val segsByRec = recs.associate { it.id to dao.getSegmentsOnce(it.id) }
+            val segsByRec = dao.getAllSegmentsOnce().groupBy { it.recordingId }
 
             var uploaded = 0
 
@@ -404,10 +405,17 @@ object GoogleDriveApiClient {
             uploaded++
 
             // 2. Per-meeting structured .txt & rich .csv files in the chosen Drive location
+            // Incremental syncs only upload meetings not yet marked SYNCED; manual syncs upload all.
+            val syncStartMs = System.currentTimeMillis()
             val dateFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            var skippedSynced = 0
             for (rec in recs) {
                 val segs = segsByRec[rec.id].orEmpty()
                 if (segs.isEmpty()) continue
+                if (!shouldUploadMeetingFiles(rec.syncStatus, forceFullSync)) {
+                    skippedSynced++
+                    continue
+                }
                 val sum = sumsById[rec.id]
                 val acts = actsByRec[rec.id].orEmpty()
                 val baseName = buildMeetingFileBaseName(dateFmt.format(Date(rec.createdAtMs)), rec.title)
@@ -436,7 +444,7 @@ object GoogleDriveApiClient {
                 )
                 uploaded++
 
-                dao.updateSyncStatus(rec.id, SyncStatus.SYNCED, null)
+                dao.updateSyncStatus(rec.id, SyncStatus.SYNCED, syncStartMs)
             }
 
             // 3. In-memory AI handoff manual (00_DRIFT_AI_INSTRUCTIONS.md) uploaded straight to Drive
@@ -466,6 +474,11 @@ object GoogleDriveApiClient {
             )
             uploaded++
 
+            com.drift.recorder.data.DriftLog.i(
+                "DriveSync",
+                "Synced recs=${recs.size} uploadedFiles=$uploaded skippedSynced=$skippedSynced forceFull=$forceFullSync elapsedMs=${System.currentTimeMillis() - syncStartMs}"
+            )
+
             val label = folderPath.ifBlank { ROOT_FOLDER_NAME }
             val summaryMsg = if (recs.isEmpty()) {
                 "Synced AI Setup Guide & starter files to $label"
@@ -479,6 +492,7 @@ object GoogleDriveApiClient {
                 masterFileIds = preGuideIds.copy(guideFileId = guideFileId)
             )
         }.getOrElse { err ->
+            com.drift.recorder.data.DriftLog.w("DriveSync", "Drive sync failed", err)
             val msg = err.message ?: "Google Drive sync failed"
             val isAuth = msg.contains("401") || msg.contains("UNAUTHENTICATED", ignoreCase = true)
             DriveSyncReport(
@@ -488,6 +502,9 @@ object GoogleDriveApiClient {
             )
         }
     }
+
+    internal fun shouldUploadMeetingFiles(syncStatus: String, forceFullSync: Boolean): Boolean =
+        forceFullSync || syncStatus != SyncStatus.SYNCED
 
     private fun findFileIdInFolder(
         accessToken: String,

@@ -19,14 +19,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -50,6 +46,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.drift.recorder.ai.ModelManagerState
 import com.drift.recorder.audio.CaptureState
 import kotlin.math.PI
 import kotlin.math.sin
@@ -66,16 +63,10 @@ object DriftColors {
 @Composable
 fun CaptureScreen(
     state: CaptureState,
-    modelsReady: Boolean,
-    isPreparingModels: Boolean,
-    modelStatusText: String?,
-    modelProgress: Float,
+    modelState: ModelManagerState,
     useHeavyAsrModel: Boolean,
-    heavyModelReady: Boolean,
     lowRamForHeavy: Boolean,
-    isDownloadingHeavy: Boolean,
-    heavyProgress: Float,
-    heavyStatusText: String?,
+    isTranscriptionRunning: Boolean,
     onPrepareStandardModels: () -> Unit,
     onSelectHeavyModel: (Boolean) -> Unit,
     onDownloadHeavyModel: () -> Unit,
@@ -83,14 +74,11 @@ fun CaptureScreen(
     onStartOrTogglePause: () -> Unit,
     onFinishSession: () -> Unit
 ) {
-    val listState = rememberLazyListState()
     var showModelHelp by remember { mutableStateOf(false) }
 
-    LaunchedEffect(state.chunks.size) {
-        if (state.chunks.isNotEmpty()) {
-            listState.animateScrollToItem(state.chunks.lastIndex)
-        }
-    }
+    val modelsReady = modelState.standardReady
+    val heavyModelReady = modelState.heavyReady
+    val isLockedByModelTransfer = modelState.isBusy
 
     Column(
         modifier = Modifier
@@ -127,7 +115,7 @@ fun CaptureScreen(
                                     color = if (showModelHelp) DriftColors.BlueInk else DriftColors.IceWash,
                                     shape = CircleShape
                                 )
-                                .clickable { showModelHelp = !showModelHelp },
+                                .clickable(enabled = !isLockedByModelTransfer) { showModelHelp = !showModelHelp },
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -154,7 +142,9 @@ fun CaptureScreen(
                                 Surface(
                                     color = if (selected) DriftColors.InkBlack else Color.Transparent,
                                     shape = CircleShape,
-                                    modifier = Modifier.clickable { onSelectHeavyModel(heavy) }
+                                    modifier = Modifier.clickable(enabled = !isLockedByModelTransfer) {
+                                        onSelectHeavyModel(heavy)
+                                    }
                                 ) {
                                     Text(
                                         text = label,
@@ -179,7 +169,7 @@ fun CaptureScreen(
                             .padding(top = 6.dp)
                     ) {
                         Text(
-                            text = "STD is built into Drift and ready offline (~800 MB RAM). HEAVY uses full-precision Parakeet FP16 (~1.2 GB download, >1 GB RAM) for maximum transcription accuracy.",
+                            text = "STD is built into Drift and ready offline (~800 MB RAM). HEAVY uses full-precision Parakeet FP16 (~1.2 GB download, 6 GB+ phone RAM recommended) for maximum transcription accuracy.",
                             color = DriftColors.InkBlack.copy(alpha = 0.8f),
                             fontSize = 12.sp,
                             lineHeight = 17.sp,
@@ -193,60 +183,52 @@ fun CaptureScreen(
                 when {
                     !useHeavyAsrModel && !heavyModelReady -> {
                         Text(
-                            text = "Heavy model (>1 GB RAM) available for higher accuracy · switch to HEAVY",
+                            text = "Heavy model available for higher accuracy · switch to HEAVY",
                             color = DriftColors.InkBlack.copy(alpha = 0.48f),
                             fontSize = 11.sp,
-                            modifier = Modifier.clickable { onSelectHeavyModel(true) }
+                            modifier = Modifier.clickable(enabled = !isLockedByModelTransfer) {
+                                onSelectHeavyModel(true)
+                            }
                         )
                     }
                     useHeavyAsrModel && !heavyModelReady -> {
-                        if (isDownloadingHeavy) {
+                        if (lowRamForHeavy) {
                             Text(
-                                text = heavyStatusText ?: "Downloading Heavy FP16 model...",
+                                text = "Phone RAM is tight for FP16 — Drift will safely fall back to STD during transcription if needed.",
                                 color = DriftColors.BlueInk,
-                                fontSize = 11.sp
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(bottom = 4.dp)
                             )
-                            Spacer(Modifier.height(4.dp))
-                            LinearProgressIndicator(
-                                progress = { heavyProgress },
+                        }
+                        modelState.errorMessage?.takeIf { it.isNotBlank() }?.let { err ->
+                            Text(
+                                text = err,
                                 color = DriftColors.BlueInk,
-                                trackColor = DriftColors.IceWash,
-                                modifier = Modifier.fillMaxWidth()
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(bottom = 4.dp)
                             )
-                        } else {
-                            if (lowRamForHeavy) {
-                                Text(
-                                    text = "Phone RAM is tight for FP16 — auto-falls back to STD if needed.",
-                                    color = DriftColors.BlueInk,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier.padding(bottom = 4.dp)
-                                )
-                            }
-                            if (!heavyStatusText.isNullOrBlank()) {
-                                Text(
-                                    text = heavyStatusText,
-                                    color = DriftColors.BlueInk,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier.padding(bottom = 4.dp)
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = onDownloadHeavyModel,
-                                border = BorderStroke(1.dp, DriftColors.InkBlack),
-                                shape = RoundedCornerShape(20.dp),
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(36.dp)
-                            ) {
-                                Text(
-                                    text = "DOWNLOAD HEAVY MODEL (~1.2 GB)",
-                                    color = DriftColors.InkBlack,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    letterSpacing = 0.8.sp
-                                )
-                            }
+                        }
+                        OutlinedButton(
+                            onClick = onDownloadHeavyModel,
+                            enabled = !isLockedByModelTransfer && !isTranscriptionRunning,
+                            border = BorderStroke(1.dp, DriftColors.InkBlack),
+                            shape = RoundedCornerShape(20.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(36.dp)
+                        ) {
+                            Text(
+                                text = if (isTranscriptionRunning) {
+                                    "FINISH TRANSCRIPTION TO DOWNLOAD HEAVY"
+                                } else {
+                                    "DOWNLOAD HEAVY MODEL (~1.2 GB)"
+                                },
+                                color = DriftColors.InkBlack,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 0.8.sp
+                            )
                         }
                     }
                     heavyModelReady -> {
@@ -262,11 +244,15 @@ fun CaptureScreen(
                             )
                             Text(
                                 text = "REMOVE HEAVY",
-                                color = DriftColors.BlueInk,
+                                color = if (!isLockedByModelTransfer && !isTranscriptionRunning) {
+                                    DriftColors.BlueInk
+                                } else {
+                                    DriftColors.InkBlack.copy(alpha = 0.3f)
+                                },
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 letterSpacing = 0.6.sp,
-                                modifier = Modifier.clickable(enabled = !isDownloadingHeavy) {
+                                modifier = Modifier.clickable(enabled = !isLockedByModelTransfer && !isTranscriptionRunning) {
                                     onRemoveHeavyModel()
                                 }
                             )
@@ -317,15 +303,17 @@ fun CaptureScreen(
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Text(
-                        text = modelStatusText ?: "Preparing built-in Standard model...",
+                        text = modelState.errorMessage
+                            ?: modelState.statusText
+                            ?: "Preparing built-in Standard model...",
                         color = DriftColors.InkBlack,
                         fontSize = 13.sp,
                         lineHeight = 18.sp
                     )
-                    if (isPreparingModels) {
+                    if (modelState.isPreparingStandard) {
                         Spacer(Modifier.height(8.dp))
                         LinearProgressIndicator(
-                            progress = { modelProgress },
+                            progress = { modelState.progress },
                             color = DriftColors.BlueInk,
                             trackColor = DriftColors.CanvasWhite,
                             modifier = Modifier.fillMaxWidth()
@@ -342,44 +330,18 @@ fun CaptureScreen(
             )
         }
 
-        if (state.chunks.isNotEmpty()) {
-            Spacer(Modifier.height(16.dp))
-            HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp)
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .padding(vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                items(state.chunks) { chunk ->
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        Text(
-                            text = chunk.speakerLabel.uppercase(),
-                            color = DriftColors.BlueInk,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.9.sp
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = chunk.originalText,
-                            color = DriftColors.InkBlack,
-                            fontSize = 15.sp,
-                            lineHeight = 22.sp
-                        )
-                    }
-                }
-            }
-        } else {
-            Spacer(Modifier.weight(1f))
-        }
+        Spacer(Modifier.weight(1f))
 
         if (!state.hasActiveSession) {
             Button(
-                onClick = { if (!modelsReady && !isPreparingModels) onPrepareStandardModels() else onStartOrTogglePause() },
-                enabled = !isPreparingModels,
+                onClick = {
+                    if (!modelsReady && !isLockedByModelTransfer) {
+                        onPrepareStandardModels()
+                    } else if (!isLockedByModelTransfer) {
+                        onStartOrTogglePause()
+                    }
+                },
+                enabled = !isLockedByModelTransfer,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = DriftColors.InkBlack,
                     contentColor = DriftColors.CanvasWhite
@@ -397,7 +359,9 @@ fun CaptureScreen(
                 Spacer(Modifier.width(10.dp))
                 Text(
                     text = when {
-                        isPreparingModels -> "PREPARING..."
+                        modelState.isDownloadingHeavy -> "DOWNLOADING MODEL..."
+                        modelState.isPreparingStandard -> "PREPARING..."
+                        modelState.isRemovingHeavy -> "UPDATING..."
                         !modelsReady -> "RETRY SETUP"
                         else -> "RECORD"
                     },

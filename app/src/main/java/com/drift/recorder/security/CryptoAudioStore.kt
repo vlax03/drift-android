@@ -5,6 +5,8 @@ import com.google.crypto.tink.KeyTemplates
 import com.google.crypto.tink.StreamingAead
 import com.google.crypto.tink.integration.android.AndroidKeysetManager
 import com.google.crypto.tink.streamingaead.StreamingAeadConfig
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -13,6 +15,12 @@ import java.io.OutputStream
 import java.nio.channels.FileChannel
 import java.nio.channels.SeekableByteChannel
 import java.nio.file.StandardOpenOption
+
+data class TranscriptionCheckpoint(
+    val completedSamples: Long,
+    val speakerCentroids: List<Pair<Int, FloatArray>>,
+    val speakerCounts: List<Int>
+)
 
 class CryptoAudioStore(context: Context) {
 
@@ -34,6 +42,7 @@ class CryptoAudioStore(context: Context) {
 
     private fun audioFile(sessionId: String) = File(recordingsDir, "$sessionId.pcm.enc")
     private fun indexFile(sessionId: String) = File(recordingsDir, "$sessionId.idx")
+    private fun checkpointFile(sessionId: String) = File(recordingsDir, "$sessionId.ckpt")
 
     fun openEncryptedOutput(sessionId: String): Pair<File, OutputStream> {
         val file = audioFile(sessionId)
@@ -63,8 +72,22 @@ class CryptoAudioStore(context: Context) {
         audioFile(sessionId).takeIf { it.exists() }?.length() ?: 0L
 
     /**
+     * Returns the exact decrypted PCM byte size using Tink's seekable channel header (O(1)),
+     * falling back to an estimate from ciphertext size if unavailable.
+     */
+    fun getDecryptedPcmByteSize(sessionId: String): Long {
+        if (!hasAudioFile(sessionId)) return 0L
+        return runCatching {
+            openSeekableDecryptedChannel(sessionId).use { it.size() }
+        }.getOrElse {
+            // AES256_GCM_HKDF_4KB adds 16-byte tag per 4KB segment (~0.4% overhead)
+            (getAudioFileSize(sessionId) - 40L).coerceAtLeast(0L)
+        }
+    }
+
+    /**
      * Saves burst timeline mapping (audioOffsetMs,wallClockMs) for speech-trimmed recordings
-     * so offline charging transcription restores exact real-world timestamps.
+     * so offline transcription restores exact real-world timestamps.
      */
     fun writeTimelineIndex(sessionId: String, entries: List<Pair<Long, Long>>) {
         if (entries.isEmpty()) return
@@ -89,7 +112,33 @@ class CryptoAudioStore(context: Context) {
     }
 
     /**
-     * Deletes the encrypted audio file and timeline index, returning total bytes reclaimed.
+     * Atomically saves window-level transcription progress so long recordings (7 min -> 2+ hours)
+     * can resume seamlessly if Android interrupts the background worker.
+     */
+    fun writeTranscriptionCheckpoint(sessionId: String, checkpoint: TranscriptionCheckpoint) {
+        runCatching {
+            val target = checkpointFile(sessionId)
+            val tmp = File(recordingsDir, "$sessionId.ckpt.tmp")
+            tmp.writeText(encodeCheckpointJson(checkpoint))
+            if (target.exists()) target.delete()
+            tmp.renameTo(target)
+        }
+    }
+
+    fun readTranscriptionCheckpoint(sessionId: String): TranscriptionCheckpoint? {
+        val target = checkpointFile(sessionId)
+        if (!target.exists() || target.length() <= 0L) return null
+        return runCatching { decodeCheckpointJson(target.readText()) }.getOrNull()
+    }
+
+    fun deleteTranscriptionCheckpoint(sessionId: String) {
+        runCatching { checkpointFile(sessionId).delete() }
+        runCatching { File(recordingsDir, "$sessionId.ckpt.tmp").delete() }
+    }
+
+    /**
+     * Deletes the encrypted audio file, timeline index, and any transcription checkpoint,
+     * returning total bytes reclaimed.
      */
     fun deleteRecording(sessionId: String): Long {
         var freed = 0L
@@ -103,6 +152,7 @@ class CryptoAudioStore(context: Context) {
             freed += idx.length()
             idx.delete()
         }
+        deleteTranscriptionCheckpoint(sessionId)
         return freed
     }
 
@@ -114,5 +164,45 @@ class CryptoAudioStore(context: Context) {
             instance ?: synchronized(this) {
                 instance ?: CryptoAudioStore(context.applicationContext).also { instance = it }
             }
+
+        internal fun encodeCheckpointJson(checkpoint: TranscriptionCheckpoint): String {
+            val root = JSONObject().apply {
+                put("completedSamples", checkpoint.completedSamples)
+                put("speakers", JSONArray().apply {
+                    checkpoint.speakerCentroids.forEachIndexed { idx, (spkId, vec) ->
+                        put(JSONObject().apply {
+                            put("id", spkId)
+                            put("count", checkpoint.speakerCounts.getOrElse(idx) { 1 })
+                            put("vec", JSONArray().apply { vec.forEach { put(it.toDouble()) } })
+                        })
+                    }
+                })
+            }
+            return root.toString()
+        }
+
+        internal fun decodeCheckpointJson(json: String): TranscriptionCheckpoint? {
+            if (json.isBlank()) return null
+            return runCatching {
+                val root = JSONObject(json)
+                val completedSamples = root.optLong("completedSamples", 0L)
+                if (completedSamples <= 0L) return@runCatching null
+                val spkArr = root.optJSONArray("speakers") ?: JSONArray()
+                val centroids = mutableListOf<Pair<Int, FloatArray>>()
+                val counts = mutableListOf<Int>()
+                for (i in 0 until spkArr.length()) {
+                    val obj = spkArr.optJSONObject(i) ?: continue
+                    val id = obj.optInt("id", i)
+                    val count = obj.optInt("count", 1).coerceAtLeast(1)
+                    val vecArr = obj.optJSONArray("vec") ?: continue
+                    val vec = FloatArray(vecArr.length()) { k -> vecArr.optDouble(k, 0.0).toFloat() }
+                    if (vec.isNotEmpty()) {
+                        centroids += id to vec
+                        counts += count
+                    }
+                }
+                TranscriptionCheckpoint(completedSamples, centroids, counts)
+            }.getOrNull()
+        }
     }
 }

@@ -123,6 +123,32 @@ object LocalMeetingSummarizer {
         RegexOption.IGNORE_CASE
     )
 
+    private val WHITESPACE_REGEX = Regex("\\s+")
+    private val SENTENCE_SPLIT_REGEX = Regex("(?<=[.!?])\\s+")
+    private val DIGIT_REGEX = Regex("\\d")
+    private val NON_ALPHA_REGEX = Regex("[^a-z]+")
+    private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
+    private val LEADING_TASK_FILLER_REGEX = Regex(
+        "^(?:to|just|probably|definitely|make sure to|try to|go ahead and)\\s+",
+        RegexOption.IGNORE_CASE
+    )
+    private val ISO_DATE_REGEX = Regex("\\b(20\\d{2})-(0?[1-9]|1[0-2])-(0?[1-9]|[12]\\d|3[01])\\b")
+    private val MONTH_DAY_REGEX = Regex("\\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s*(20\\d{2}))?\\b")
+    private val SLASH_DATE_REGEX = Regex("\\b(?:by|before|on|due|until)\\s+(0?[1-9]|1[0-2])/(0?[1-9]|[12]\\d|3[01])(?:/(20\\d{2}|\\d{2}))?\\b")
+    private val RELATIVE_OFFSET_REGEX = Regex("\\bin\\s+(\\d+|one|two|three|four|five|six|seven|eight|nine|ten|fourteen|thirty)\\s+(day|days|week|weeks)\\b")
+    private val TODAY_REGEX = Regex("\\b(?:today|tonight|end of (?:the )?day|eod|cob|close of business)\\b")
+    private val EOD_REGEX = Regex("\\b(?:eod|end of (?:the )?day|cob|close of business)\\b")
+    private val TOMORROW_REGEX = Regex("\\btomorrow\\b")
+    private val EOW_REGEX = Regex("\\b(?:end of (?:the |this )?week|eow)\\b")
+    private val EOM_REGEX = Regex("\\b(?:end of (?:the |this )?month|eom)\\b")
+    private val WEEKDAY_REGEX = Regex("\\b(?:(next|this|by|before|on|until|due)\\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\\b")
+    private val WEEKDAY_CONTEXT_REGEX = Regex("\\b(?:due|deadline|meeting|finish|deliver|send|call|submit|review)\\b")
+    private val NEXT_WEEK_REGEX = Regex("\\bnext week\\b")
+    private val TIME_QUALIFIER_REGEX = Regex(
+        "\\b(?:by|before|at)\\s+(noon|midnight|\\d{1,2}(?::\\d{2})?\\s*(?:am|pm|a\\.m\\.|p\\.m\\.))\\b",
+        RegexOption.IGNORE_CASE
+    )
+
     private val MONTH_MAP = mapOf(
         "jan" to Month.JANUARY, "january" to Month.JANUARY,
         "feb" to Month.FEBRUARY, "february" to Month.FEBRUARY,
@@ -200,9 +226,9 @@ object LocalMeetingSummarizer {
                 lastDistinctSpeaker = prevSegSpeaker
             }
             val pieces = seg.originalText
-                .replace(Regex("\\s+"), " ")
+                .replace(WHITESPACE_REGEX, " ")
                 .trim()
-                .split(Regex("(?<=[.!?])\\s+"))
+                .split(SENTENCE_SPLIT_REGEX)
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
 
@@ -223,9 +249,7 @@ object LocalMeetingSummarizer {
         val seenActionTokens = mutableListOf<Set<String>>()
 
         rawSentences.forEach { sent ->
-            val clauses = sent.text.split(CLAUSE_SPLIT_REGEX)
-                .map { it.trim().trimEnd(',', ';') }
-                .filter { it.length >= 8 }
+            val clauses = splitIntoClauses(sent.text, participants)
 
             clauses.forEach { clause ->
                 val action = extractActionFromClause(
@@ -287,7 +311,7 @@ object LocalMeetingSummarizer {
             // Prefer informative medium-length statements over tiny fragments or rambling walls
             if (words in 8..32) boost += 0.25
             // Boost statements with concrete numbers, dates, prices, or deadlines
-            if (Regex("\\d").containsMatchIn(cleaned)) boost += 0.22
+            if (DIGIT_REGEX.containsMatchIn(cleaned)) boost += 0.22
             if (extractDeadline(cleaned, meetingDate) != null) boost += 0.20
             if (DECISION_REGEX.containsMatchIn(cleaned)) boost += 0.30
             // Slight preference for opening context and closing wrap-up
@@ -342,6 +366,32 @@ object LocalMeetingSummarizer {
             decisions = finalDecisions,
             participants = participants
         )
+    }
+
+    private fun splitIntoClauses(sentence: String, participants: List<String>): List<String> {
+        val rawParts = sentence.split(CLAUSE_SPLIT_REGEX)
+            .map { it.trim().trimEnd(',', ';') }
+            .filter { it.isNotEmpty() }
+        if (rawParts.size <= 1) return rawParts.filter { it.length >= 8 }
+
+        // Re-attach short vocative prefixes (e.g. "Jordan" / "Hey Jordan") to the following
+        // delegation clause so named-owner attribution ("Jordan, can you...") is preserved.
+        val merged = mutableListOf<String>()
+        var i = 0
+        while (i < rawParts.size) {
+            val part = rawParts[i]
+            val isShortVocative = i + 1 < rawParts.size &&
+                wordCount(part) <= 3 &&
+                detectNamedOwner(part, participants) != null
+            if (isShortVocative) {
+                merged += "$part, ${rawParts[i + 1]}"
+                i += 2
+            } else {
+                merged += part
+                i += 1
+            }
+        }
+        return merged.filter { it.length >= 8 }
     }
 
     private fun extractActionFromClause(
@@ -497,7 +547,7 @@ object LocalMeetingSummarizer {
         }
 
         // 1. Explicit ISO date: 2026-12-30
-        Regex("\\b(20\\d{2})-(0?[1-9]|1[0-2])-(0?[1-9]|[12]\\d|3[01])\\b").find(lower)?.let { m ->
+        ISO_DATE_REGEX.find(lower)?.let { m ->
             val date = runCatching {
                 LocalDate.of(m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt())
             }.getOrNull()
@@ -505,73 +555,68 @@ object LocalMeetingSummarizer {
         }
 
         // 2. Month + day: "Jan 15", "January 15th", "by Dec 30"
-        Regex("\\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s*(20\\d{2}))?\\b")
-            .find(lower)?.let { m ->
-                val month = MONTH_MAP[m.groupValues[1]]
-                val day = m.groupValues[2].toIntOrNull()
-                val explicitYear = m.groupValues[3].toIntOrNull()
-                if (month != null && day != null && day in 1..31) {
-                    val baseYear = explicitYear ?: meetingDate.year
-                    val candidate = runCatching { LocalDate.of(baseYear, month, day) }.getOrNull()
-                    if (candidate != null) {
-                        val resolved = if (explicitYear == null && candidate.isBefore(meetingDate.minusDays(7))) {
-                            runCatching { LocalDate.of(baseYear + 1, month, day) }.getOrDefault(candidate)
-                        } else {
-                            candidate
-                        }
-                        return formatWithDate(resolved)
-                    }
-                }
-            }
-
-        // 3. Slash date: "by 1/15" or "on 12/30/2026"
-        Regex("\\b(?:by|before|on|due|until)\\s+(0?[1-9]|1[0-2])/(0?[1-9]|[12]\\d|3[01])(?:/(20\\d{2}|\\d{2}))?\\b")
-            .find(lower)?.let { m ->
-                val month = m.groupValues[1].toInt()
-                val day = m.groupValues[2].toInt()
-                val yrRaw = m.groupValues[3]
-                val year = when (yrRaw.length) {
-                    4 -> yrRaw.toInt()
-                    2 -> 2000 + yrRaw.toInt()
-                    else -> meetingDate.year
-                }
-                val candidate = runCatching { LocalDate.of(year, month, day) }.getOrNull()
+        MONTH_DAY_REGEX.find(lower)?.let { m ->
+            val month = MONTH_MAP[m.groupValues[1]]
+            val day = m.groupValues[2].toIntOrNull()
+            val explicitYear = m.groupValues[3].toIntOrNull()
+            if (month != null && day != null && day in 1..31) {
+                val baseYear = explicitYear ?: meetingDate.year
+                val candidate = runCatching { LocalDate.of(baseYear, month, day) }.getOrNull()
                 if (candidate != null) {
-                    val resolved = if (yrRaw.isEmpty() && candidate.isBefore(meetingDate.minusDays(7))) {
-                        runCatching { LocalDate.of(year + 1, month, day) }.getOrDefault(candidate)
-                    } else candidate
+                    val resolved = if (explicitYear == null && candidate.isBefore(meetingDate.minusDays(7))) {
+                        runCatching { LocalDate.of(baseYear + 1, month, day) }.getOrDefault(candidate)
+                    } else {
+                        candidate
+                    }
                     return formatWithDate(resolved)
                 }
             }
+        }
 
-        // 4. Relative day offsets: "in 3 days", "in two weeks"
-        Regex("\\bin\\s+(\\d+|one|two|three|four|five|six|seven|eight|nine|ten|fourteen|thirty)\\s+(day|days|week|weeks)\\b")
-            .find(lower)?.let { m ->
-                val count = m.groupValues[1].toIntOrNull() ?: NUMBER_WORDS[m.groupValues[1]] ?: return@let
-                val unit = m.groupValues[2]
-                val resolved = if (unit.startsWith("week")) {
-                    meetingDate.plusWeeks(count.toLong())
-                } else {
-                    meetingDate.plusDays(count.toLong())
-                }
+        // 3. Slash date: "by 1/15" or "on 12/30/2026"
+        SLASH_DATE_REGEX.find(lower)?.let { m ->
+            val month = m.groupValues[1].toInt()
+            val day = m.groupValues[2].toInt()
+            val yrRaw = m.groupValues[3]
+            val year = when (yrRaw.length) {
+                4 -> yrRaw.toInt()
+                2 -> 2000 + yrRaw.toInt()
+                else -> meetingDate.year
+            }
+            val candidate = runCatching { LocalDate.of(year, month, day) }.getOrNull()
+            if (candidate != null) {
+                val resolved = if (yrRaw.isEmpty() && candidate.isBefore(meetingDate.minusDays(7))) {
+                    runCatching { LocalDate.of(year + 1, month, day) }.getOrDefault(candidate)
+                } else candidate
                 return formatWithDate(resolved)
             }
+        }
+
+        // 4. Relative day offsets: "in 3 days", "in two weeks"
+        RELATIVE_OFFSET_REGEX.find(lower)?.let { m ->
+            val count = m.groupValues[1].toIntOrNull() ?: NUMBER_WORDS[m.groupValues[1]] ?: return@let
+            val unit = m.groupValues[2]
+            val resolved = if (unit.startsWith("week")) {
+                meetingDate.plusWeeks(count.toLong())
+            } else {
+                meetingDate.plusDays(count.toLong())
+            }
+            return formatWithDate(resolved)
+        }
 
         // 5. Today / EOD / Tonight
-        if (Regex("\\b(?:today|tonight|end of (?:the )?day|eod|cob|close of business)\\b").containsMatchIn(lower)) {
-            val label = if (Regex("\\b(?:eod|end of (?:the )?day|cob|close of business)\\b").containsMatchIn(lower)) {
-                "EOD"
-            } else "Today"
+        if (TODAY_REGEX.containsMatchIn(lower)) {
+            val label = if (EOD_REGEX.containsMatchIn(lower)) "EOD" else "Today"
             return formatWithDate(meetingDate, label)
         }
 
         // 6. Tomorrow
-        if (Regex("\\btomorrow\\b").containsMatchIn(lower)) {
+        if (TOMORROW_REGEX.containsMatchIn(lower)) {
             return formatWithDate(meetingDate.plusDays(1), "Tomorrow")
         }
 
         // 7. End of week / EOW
-        if (Regex("\\b(?:end of (?:the |this )?week|eow)\\b").containsMatchIn(lower)) {
+        if (EOW_REGEX.containsMatchIn(lower)) {
             val friday = if (meetingDate.dayOfWeek.value <= DayOfWeek.FRIDAY.value) {
                 meetingDate.with(TemporalAdjusters.nextOrSame(DayOfWeek.FRIDAY))
             } else {
@@ -581,34 +626,33 @@ object LocalMeetingSummarizer {
         }
 
         // 8. End of month / EOM
-        if (Regex("\\b(?:end of (?:the |this )?month|eom)\\b").containsMatchIn(lower)) {
+        if (EOM_REGEX.containsMatchIn(lower)) {
             val eom = meetingDate.with(TemporalAdjusters.lastDayOfMonth())
             return formatWithDate(eom, "End of Month")
         }
 
         // 9. Weekday references: "by Friday", "next Monday", "this Thursday"
-        Regex("\\b(?:(next|this|by|before|on|until|due)\\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\\b")
-            .find(lower)?.let { m ->
-                val qualifier = m.groupValues[1]
-                val dayName = m.groupValues[2]
-                // Require either a temporal qualifier OR deadline context to avoid false hits
-                if (qualifier.isEmpty() && !Regex("\\b(?:due|deadline|meeting|finish|deliver|send|call|submit|review)\\b").containsMatchIn(lower)) {
-                    return@let
-                }
-                val dow = DAY_OF_WEEK_MAP[dayName] ?: return@let
-                val nextSame = meetingDate.with(TemporalAdjusters.next(dow))
-                val resolved = if (qualifier == "next") {
-                    // "next Monday" when today is earlier in the week usually means the following week's Monday
-                    val daysAhead = java.time.temporal.ChronoUnit.DAYS.between(meetingDate, nextSame)
-                    if (daysAhead <= 3 && dow.value > meetingDate.dayOfWeek.value) nextSame.plusWeeks(1) else nextSame
-                } else {
-                    nextSame
-                }
-                return formatWithDate(resolved)
+        WEEKDAY_REGEX.find(lower)?.let { m ->
+            val qualifier = m.groupValues[1]
+            val dayName = m.groupValues[2]
+            // Require either a temporal qualifier OR deadline context to avoid false hits
+            if (qualifier.isEmpty() && !WEEKDAY_CONTEXT_REGEX.containsMatchIn(lower)) {
+                return@let
             }
+            val dow = DAY_OF_WEEK_MAP[dayName] ?: return@let
+            val nextSame = meetingDate.with(TemporalAdjusters.next(dow))
+            val resolved = if (qualifier == "next") {
+                // "next Monday" when today is earlier in the week usually means the following week's Monday
+                val daysAhead = java.time.temporal.ChronoUnit.DAYS.between(meetingDate, nextSame)
+                if (daysAhead <= 3 && dow.value > meetingDate.dayOfWeek.value) nextSame.plusWeeks(1) else nextSame
+            } else {
+                nextSame
+            }
+            return formatWithDate(resolved)
+        }
 
         // 10. "next week"
-        if (Regex("\\bnext week\\b").containsMatchIn(lower)) {
+        if (NEXT_WEEK_REGEX.containsMatchIn(lower)) {
             val nextMon = meetingDate.with(TemporalAdjusters.next(DayOfWeek.MONDAY))
             return formatWithDate(nextMon, "Next Week")
         }
@@ -622,11 +666,10 @@ object LocalMeetingSummarizer {
     }
 
     private fun extractTimeQualifier(text: String): String? {
-        Regex("\\b(?:by|before|at)\\s+(noon|midnight|\\d{1,2}(?::\\d{2})?\\s*(?:am|pm|a\\.m\\.|p\\.m\\.))\\b", RegexOption.IGNORE_CASE)
-            .find(text)?.let { m ->
-                val raw = m.groupValues[1].uppercase(Locale.US).replace(".", "").replace(Regex("\\s+"), " ")
-                return "By $raw"
-            }
+        TIME_QUALIFIER_REGEX.find(text)?.let { m ->
+            val raw = m.groupValues[1].uppercase(Locale.US).replace(".", "").replace(WHITESPACE_REGEX, " ")
+            return "By $raw"
+        }
         return null
     }
 
@@ -658,13 +701,13 @@ object LocalMeetingSummarizer {
 
     private fun hasActionVerb(text: String): Boolean {
         val words = text.lowercase(Locale.US)
-            .split(Regex("[^a-z]+"))
+            .split(NON_ALPHA_REGEX)
             .filter { it.length >= 2 }
         return words.any { it in ACTION_VERBS }
     }
 
     private fun cleanSentence(raw: String): String {
-        val stripped = raw.replace(Regex("\\s+"), " ")
+        val stripped = raw.replace(WHITESPACE_REGEX, " ")
             .trim()
             .replace(LEADING_FILLER_REGEX, "")
             .trim()
@@ -674,9 +717,9 @@ object LocalMeetingSummarizer {
 
     private fun cleanTaskBody(raw: String): String {
         val cleaned = raw
-            .replace(Regex("\\s+"), " ")
+            .replace(WHITESPACE_REGEX, " ")
             .trim()
-            .replace(Regex("^(?:to|just|probably|definitely|make sure to|try to|go ahead and)\\s+", RegexOption.IGNORE_CASE), "")
+            .replace(LEADING_TASK_FILLER_REGEX, "")
             .trimEnd('.', '?', '!', ',', ';')
             .trim()
             .take(160)
@@ -716,11 +759,11 @@ object LocalMeetingSummarizer {
     }
 
     private fun wordCount(text: String): Int =
-        text.trim().split(Regex("\\s+")).count { it.isNotEmpty() }
+        text.trim().split(WHITESPACE_REGEX).count { it.isNotEmpty() }
 
     private fun contentTokens(text: String): Set<String> =
         text.lowercase(Locale.US)
-            .split(Regex("[^a-z0-9]+"))
+            .split(NON_ALNUM_REGEX)
             .filter { it.length >= 3 && it !in STOP_WORDS }
             .toSet()
 

@@ -47,6 +47,7 @@ import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -74,6 +75,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.drift.recorder.ai.LocalMeetingSummarizer
+import com.drift.recorder.ai.TranscriptionProgressState
 import com.drift.recorder.audio.PlaybackState
 import com.drift.recorder.data.ActionItemEntity
 import com.drift.recorder.data.InputValidator
@@ -120,6 +122,7 @@ fun LibraryScreen(
     expandedSummary: MeetingSummaryEntity?,
     expandedActionItems: List<ActionItemEntity>,
     playback: PlaybackState,
+    transcriptionProgress: TranscriptionProgressState,
     searchQuery: String,
     onSearchChange: (String) -> Unit,
     onToggleExpandRecording: (RecordingEntity) -> Unit,
@@ -128,7 +131,8 @@ fun LibraryScreen(
     onDeleteAudioOnly: (RecordingEntity) -> Unit,
     onTogglePlay: (RecordingEntity) -> Unit,
     onSeek: (RecordingEntity, Long) -> Unit,
-    onTranscribeRecording: (RecordingEntity) -> Unit,
+    onTranscribeRecording: (RecordingEntity, Boolean) -> Unit,
+    onCancelTranscription: () -> Unit,
     onSummarizeRecording: (RecordingEntity) -> Unit,
     onToggleActionItem: (recordingId: String, itemId: Long, completed: Boolean) -> Unit,
     onRenameSpeaker: (recordingId: String, oldLabel: String, newLabel: String) -> Unit,
@@ -677,6 +681,11 @@ fun LibraryScreen(
                 items(displayedRecordings, key = { it.id }) { item ->
                     val isExpanded = expandedRecordingId == item.id
                     val isThisPlaying = playback.activeRecordingId == item.id
+                    val isActivelyTranscribing = transcriptionProgress.activeRecordingId == item.id &&
+                        transcriptionProgress.isRunning
+                    val activePct = if (isActivelyTranscribing) {
+                        (transcriptionProgress.progress * 100f).toInt().coerceIn(0, 100)
+                    } else null
                     val itemDuration = if (isThisPlaying && playback.durationMs > 0L) {
                         playback.durationMs
                     } else {
@@ -697,9 +706,9 @@ fun LibraryScreen(
                                 modifier = Modifier
                                     .size(7.dp)
                                     .background(
-                                        when (item.transcriptionStatus) {
-                                            TranscriptionStatus.VERIFIED -> DriftColors.AcousticBlue
-                                            TranscriptionStatus.TRANSCRIBING -> DriftColors.BlueInk
+                                        when {
+                                            item.transcriptionStatus == TranscriptionStatus.VERIFIED -> DriftColors.AcousticBlue
+                                            isActivelyTranscribing -> DriftColors.BlueInk
                                             else -> DriftColors.Hairline
                                         },
                                         CircleShape
@@ -749,8 +758,12 @@ fun LibraryScreen(
                                         }
                                     }
                                     Text(
-                                        text = compactStatus(item),
-                                        color = DriftColors.InkBlack.copy(alpha = 0.5f),
+                                        text = compactStatus(item, isActivelyTranscribing, activePct),
+                                        color = if (isActivelyTranscribing) {
+                                            DriftColors.BlueInk
+                                        } else {
+                                            DriftColors.InkBlack.copy(alpha = 0.5f)
+                                        },
                                         fontSize = 11.sp
                                     )
                                     if (item.syncStatus == SyncStatus.SYNCED) {
@@ -795,105 +808,168 @@ fun LibraryScreen(
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Column(modifier = Modifier.padding(12.dp)) {
-                                                MinimalWaveformScrubber(
-                                                    progress = if (itemDuration > 0L) {
-                                                        (itemPosition.toFloat() / itemDuration).coerceIn(0f, 1f)
-                                                    } else 0f,
-                                                    seed = item.id.hashCode(),
-                                                    onScrubFraction = { frac ->
-                                                        onSeek(item, (frac * itemDuration).toLong())
-                                                    },
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .height(34.dp)
-                                                )
-                                                Spacer(Modifier.height(4.dp))
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                                        IconButton(
-                                                            onClick = { onSeek(item, (itemPosition - 10_000L).coerceAtLeast(0L)) },
-                                                            modifier = Modifier.size(30.dp)
-                                                        ) {
-                                                            Icon(
-                                                                Icons.Default.SkipPrevious,
-                                                                contentDescription = "Back 10s",
-                                                                tint = DriftColors.InkBlack,
-                                                                modifier = Modifier.size(18.dp)
-                                                            )
-                                                        }
-                                                        IconButton(
-                                                            onClick = { onTogglePlay(item) },
-                                                            modifier = Modifier.size(34.dp)
-                                                        ) {
-                                                            Icon(
-                                                                imageVector = if (isThisPlaying && playback.isPlaying) {
-                                                                    Icons.Default.Pause
-                                                                } else {
-                                                                    Icons.Default.PlayArrow
-                                                                },
-                                                                contentDescription = "Play/Pause",
-                                                                tint = DriftColors.InkBlack,
-                                                                modifier = Modifier.size(22.dp)
-                                                            )
-                                                        }
-                                                        IconButton(
-                                                            onClick = { onSeek(item, itemPosition + 10_000L) },
-                                                            modifier = Modifier.size(30.dp)
-                                                        ) {
-                                                            Icon(
-                                                                Icons.Default.SkipNext,
-                                                                contentDescription = "Forward 10s",
-                                                                tint = DriftColors.InkBlack,
-                                                                modifier = Modifier.size(18.dp)
-                                                            )
-                                                        }
-                                                    }
-
-                                                    Row(
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                            MinimalWaveformScrubber(
+                                                progress = if (itemDuration > 0L) {
+                                                    (itemPosition.toFloat() / itemDuration).coerceIn(0f, 1f)
+                                                } else 0f,
+                                                seed = item.id.hashCode(),
+                                                onScrubFraction = { frac ->
+                                                    onSeek(item, (frac * itemDuration).toLong())
+                                                },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(34.dp)
+                                            )
+                                            Spacer(Modifier.height(4.dp))
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    IconButton(
+                                                        onClick = { onSeek(item, (itemPosition - 10_000L).coerceAtLeast(0L)) },
+                                                        modifier = Modifier.size(30.dp)
                                                     ) {
-                                                        Text(
-                                                            text = "${formatMs(itemPosition)} / ${formatMs(itemDuration)}",
-                                                            color = DriftColors.InkBlack.copy(alpha = 0.65f),
-                                                            fontFamily = FontFamily.Monospace,
-                                                            fontSize = 11.sp
+                                                        Icon(
+                                                            Icons.Default.SkipPrevious,
+                                                            contentDescription = "Back 10s",
+                                                            tint = DriftColors.InkBlack,
+                                                            modifier = Modifier.size(18.dp)
                                                         )
-                                                        if (expandedSegments.isNotEmpty() &&
-                                                            item.transcriptionStatus != TranscriptionStatus.TRANSCRIBING
-                                                        ) {
-                                                            Text(
-                                                                text = "DROP AUDIO",
-                                                                color = DriftColors.BlueInk,
-                                                                fontSize = 10.sp,
-                                                                fontWeight = FontWeight.SemiBold,
-                                                                letterSpacing = 0.5.sp,
-                                                                modifier = Modifier.clickable { confirmAudioDelete = item }
-                                                            )
-                                                        }
+                                                    }
+                                                    IconButton(
+                                                        onClick = { onTogglePlay(item) },
+                                                        modifier = Modifier.size(34.dp)
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = if (isThisPlaying && playback.isPlaying) {
+                                                                Icons.Default.Pause
+                                                            } else {
+                                                                Icons.Default.PlayArrow
+                                                            },
+                                                            contentDescription = "Play/Pause",
+                                                            tint = DriftColors.InkBlack,
+                                                            modifier = Modifier.size(22.dp)
+                                                        )
+                                                    }
+                                                    IconButton(
+                                                        onClick = { onSeek(item, itemPosition + 10_000L) },
+                                                        modifier = Modifier.size(30.dp)
+                                                    ) {
+                                                        Icon(
+                                                            Icons.Default.SkipNext,
+                                                            contentDescription = "Forward 10s",
+                                                            tint = DriftColors.InkBlack,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
                                                     }
                                                 }
-                                                if (isThisPlaying && !playback.errorMessage.isNullOrBlank()) {
-                                                    Spacer(Modifier.height(4.dp))
+
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                                ) {
                                                     Text(
-                                                        text = playback.errorMessage,
-                                                        color = DriftColors.BlueInk,
+                                                        text = "${formatMs(itemPosition)} / ${formatMs(itemDuration)}",
+                                                        color = DriftColors.InkBlack.copy(alpha = 0.65f),
+                                                        fontFamily = FontFamily.Monospace,
                                                         fontSize = 11.sp
                                                     )
+                                                    if (expandedSegments.isNotEmpty() &&
+                                                        item.transcriptionStatus == TranscriptionStatus.VERIFIED &&
+                                                        !isActivelyTranscribing
+                                                    ) {
+                                                        Text(
+                                                            text = "DROP AUDIO",
+                                                            color = DriftColors.BlueInk,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            letterSpacing = 0.5.sp,
+                                                            modifier = Modifier.clickable { confirmAudioDelete = item }
+                                                        )
+                                                    }
                                                 }
                                             }
+                                            if (isThisPlaying && !playback.errorMessage.isNullOrBlank()) {
+                                                Spacer(Modifier.height(4.dp))
+                                                Text(
+                                                    text = playback.errorMessage,
+                                                    color = DriftColors.BlueInk,
+                                                    fontSize = 11.sp
+                                                )
+                                            }
+                                        }
                                     }
 
                                     Spacer(Modifier.height(10.dp))
                                 }
 
-                                // Dedicated full-width mobile-friendly action toolbar (5 spacious 48dp targets)
-                                val isBusyTranscribing = item.transcriptionStatus == TranscriptionStatus.TRANSCRIBING
-                                if (expandedSegments.isNotEmpty()) {
+                                // Live transcription progress banner (shown even as partial windows stream in)
+                                if (isActivelyTranscribing) {
+                                    Surface(
+                                        color = DriftColors.IceWash.copy(alpha = 0.65f),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(bottom = 10.dp)
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = transcriptionProgress.stage.ifBlank { "Transcribing locally..." },
+                                                    color = DriftColors.InkBlack,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Spacer(Modifier.width(8.dp))
+                                                Text(
+                                                    text = "${activePct ?: 0}%",
+                                                    color = DriftColors.BlueInk,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                            LinearProgressIndicator(
+                                                progress = { transcriptionProgress.progress.coerceIn(0f, 1f) },
+                                                color = DriftColors.BlueInk,
+                                                trackColor = DriftColors.CanvasWhite,
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.End
+                                            ) {
+                                                Text(
+                                                    text = "PAUSE / CANCEL",
+                                                    color = DriftColors.InkBlack.copy(alpha = 0.7f),
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    letterSpacing = 0.7.sp,
+                                                    modifier = Modifier
+                                                        .clickable { onCancelTranscription() }
+                                                        .padding(vertical = 2.dp, horizontal = 4.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Dedicated full-width mobile-friendly action toolbar
+                                val isFinalizedTranscript = expandedSegments.isNotEmpty() &&
+                                    !isActivelyTranscribing &&
+                                    item.transcriptionStatus != TranscriptionStatus.PENDING_CHARGE &&
+                                    item.transcriptionStatus != TranscriptionStatus.TRANSCRIBING
+                                if (isFinalizedTranscript) {
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -950,9 +1026,11 @@ fun LibraryScreen(
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         if (!item.audioDeleted) {
+                                            val isStaleOrPartial = expandedSegments.isNotEmpty() ||
+                                                item.transcriptionStatus == TranscriptionStatus.TRANSCRIBING
                                             Button(
-                                                onClick = { onTranscribeRecording(item) },
-                                                enabled = !isBusyTranscribing,
+                                                onClick = { onTranscribeRecording(item, false) },
+                                                enabled = !isActivelyTranscribing,
                                                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
                                                 colors = ButtonDefaults.buttonColors(
                                                     containerColor = DriftColors.InkBlack,
@@ -964,7 +1042,11 @@ fun LibraryScreen(
                                                     .height(42.dp)
                                             ) {
                                                 Text(
-                                                    text = if (isBusyTranscribing) "TRANSCRIBING..." else "TRANSCRIBE",
+                                                    text = when {
+                                                        isActivelyTranscribing -> "TRANSCRIBING ${activePct ?: 0}%..."
+                                                        isStaleOrPartial -> "RESUME TRANSCRIPTION"
+                                                        else -> "TRANSCRIBE"
+                                                    },
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.SemiBold,
                                                     letterSpacing = 0.8.sp
@@ -997,12 +1079,14 @@ fun LibraryScreen(
                                 Spacer(Modifier.height(12.dp))
                                 if (expandedSegments.isEmpty()) {
                                     Text(
-                                        text = when (item.transcriptionStatus) {
-                                            TranscriptionStatus.TRANSCRIBING -> "Transcribing locally..."
-                                            TranscriptionStatus.PENDING_CHARGE -> "Queued for local transcription..."
+                                        text = when {
+                                            isActivelyTranscribing -> transcriptionProgress.stage.ifBlank { "Transcribing locally..." }
+                                            !item.validationSummary.isNullOrBlank() -> item.validationSummary
+                                            item.transcriptionStatus == TranscriptionStatus.TRANSCRIBING -> "Previous run interrupted — tap Resume Transcription"
+                                            item.transcriptionStatus == TranscriptionStatus.PENDING_CHARGE -> "Queued for local transcription..."
                                             else -> "No transcript yet"
                                         },
-                                        color = DriftColors.InkBlack.copy(alpha = 0.45f),
+                                        color = DriftColors.InkBlack.copy(alpha = 0.5f),
                                         fontSize = 13.sp,
                                         modifier = Modifier.padding(vertical = 6.dp)
                                     )
@@ -1053,13 +1137,13 @@ fun LibraryScreen(
                                                 fontWeight = FontWeight.Bold,
                                                 letterSpacing = 0.7.sp,
                                                 modifier = Modifier
-                                                    .clickable { onSummarizeRecording(item) }
+                                                    .clickable(enabled = !isActivelyTranscribing) { onSummarizeRecording(item) }
                                                     .padding(horizontal = 8.dp, vertical = 6.dp)
                                             )
                                         } else if (!item.audioDeleted) {
                                             Text(
-                                                text = if (isBusyTranscribing) "WORKING..." else "RE-TRANSCRIBE",
-                                                color = if (isBusyTranscribing) {
+                                                text = if (isActivelyTranscribing) "WORKING..." else "RE-TRANSCRIBE",
+                                                color = if (isActivelyTranscribing) {
                                                     DriftColors.InkBlack.copy(alpha = 0.4f)
                                                 } else {
                                                     DriftColors.BlueInk
@@ -1068,8 +1152,8 @@ fun LibraryScreen(
                                                 fontWeight = FontWeight.Bold,
                                                 letterSpacing = 0.6.sp,
                                                 modifier = Modifier
-                                                    .clickable(enabled = !isBusyTranscribing) {
-                                                        onTranscribeRecording(item)
+                                                    .clickable(enabled = !isActivelyTranscribing) {
+                                                        onTranscribeRecording(item, true)
                                                     }
                                                     .padding(horizontal = 8.dp, vertical = 6.dp)
                                             )
@@ -1315,12 +1399,17 @@ fun LibraryScreen(
     }
 }
 
-private fun compactStatus(item: RecordingEntity): String {
-    val base = when (item.transcriptionStatus) {
-        TranscriptionStatus.PENDING_CHARGE -> "Audio"
-        TranscriptionStatus.TRANSCRIBING -> "Transcribing..."
-        TranscriptionStatus.NEEDS_REVIEW -> "Review"
-        TranscriptionStatus.VERIFIED -> if (item.audioDeleted) "Text" else "Transcribed"
+private fun compactStatus(
+    item: RecordingEntity,
+    isActivelyTranscribing: Boolean = false,
+    activePct: Int? = null
+): String {
+    val base = when {
+        isActivelyTranscribing -> if (activePct != null) "Transcribing $activePct%" else "Transcribing..."
+        item.transcriptionStatus == TranscriptionStatus.TRANSCRIBING -> "Interrupted · Tap to resume"
+        item.transcriptionStatus == TranscriptionStatus.PENDING_CHARGE -> "Audio"
+        item.transcriptionStatus == TranscriptionStatus.NEEDS_REVIEW -> "Review"
+        item.transcriptionStatus == TranscriptionStatus.VERIFIED -> if (item.audioDeleted) "Text" else "Transcribed"
         else -> "Recording"
     }
     if (!item.audioDeleted &&

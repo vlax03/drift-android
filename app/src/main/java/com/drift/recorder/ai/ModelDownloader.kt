@@ -4,6 +4,8 @@ import android.app.ActivityManager
 import android.content.Context
 import android.os.StatFs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.HttpURLConnection
@@ -14,6 +16,15 @@ data class ModelAsset(
     val relativePath: String,
     val url: String,
     val expectedSha256: String
+)
+
+data class ModelTransferProgress(
+    val completedFiles: Int,
+    val totalFiles: Int,
+    val fileProgress: Float,
+    val fileName: String,
+    val bytesTransferred: Long = 0L,
+    val totalBytes: Long = 0L
 )
 
 class ModelDownloader(context: Context) {
@@ -91,21 +102,27 @@ class ModelDownloader(context: Context) {
         )
     )
 
-    fun areModelsReady(): Boolean = requiredAssets.all {
-        val f = File(modelsDir, it.relativePath)
-        f.exists() && f.length() > 0L
-    }
+    private val standardManifestFile = File(modelsDir, STANDARD_MANIFEST_NAME)
+    private val heavyManifestFile = File(modelsDir, HEAVY_MANIFEST_NAME)
 
-    fun isHeavyModelReady(): Boolean = heavyAsrAssets.all {
-        val f = File(modelsDir, it.relativePath)
-        f.exists() && f.length() > 0L
+    fun areModelsReady(): Boolean = verifyAssetSuite(requiredAssets, standardManifestFile)
+
+    fun isHeavyModelReady(): Boolean {
+        val heavyDir = File(modelsDir, "parakeet_fp16")
+        val hasInFlightTmp = heavyDir.exists() &&
+            heavyDir.listFiles()?.any { it.isFile && it.name.endsWith(".tmp") } == true
+        if (hasInFlightTmp) return false
+        return verifyAssetSuite(heavyAsrAssets, heavyManifestFile)
     }
 
     fun deleteHeavyModel(): Long {
         val dir = File(modelsDir, "parakeet_fp16")
-        if (!dir.exists()) return 0L
-        val bytes = dir.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
-        runCatching { dir.deleteRecursively() }
+        var bytes = 0L
+        if (dir.exists()) {
+            bytes = dir.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
+            runCatching { dir.deleteRecursively() }
+        }
+        runCatching { if (heavyManifestFile.exists()) heavyManifestFile.delete() }
         return bytes
     }
 
@@ -120,6 +137,20 @@ class ModelDownloader(context: Context) {
         am.getMemoryInfo(info)
         info.totalMem >= MIN_RECOMMENDED_HEAVY_RAM_BYTES
     }.getOrDefault(true)
+
+    /**
+     * Checks live available device memory immediately before loading FP16 ONNX weights so
+     * transcription can fall back to Standard INT8 cleanly instead of hitting the Linux LMK
+     * killer (SIGKILL) on tight-RAM devices.
+     */
+    fun hasAvailableRamForHeavyModel(context: Context): Boolean = runCatching {
+        val am = context.getSystemService(ActivityManager::class.java) ?: return@runCatching true
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        !info.lowMemory &&
+            info.totalMem >= MIN_RECOMMENDED_HEAVY_RAM_BYTES &&
+            info.availMem >= MIN_AVAILABLE_HEAVY_RAM_BYTES
+    }.getOrDefault(false)
 
     fun hasBundledStandardModels(): Boolean = runCatching {
         appContext.assets.open("models_v3/silero_vad.onnx").use { }
@@ -136,28 +167,38 @@ class ModelDownloader(context: Context) {
     suspend fun ensureStandardModelsReady(
         onProgress: (completedFiles: Int, totalFiles: Int, fileProgress: Float, fileName: String) -> Unit
     ) {
+        ensureStandardModelsReadyDetailed { p ->
+            onProgress(p.completedFiles, p.totalFiles, p.fileProgress, p.fileName)
+        }
+    }
+
+    suspend fun ensureStandardModelsReadyDetailed(
+        onProgress: (ModelTransferProgress) -> Unit
+    ) {
         if (areModelsReady()) return
         if (hasBundledStandardModels()) {
             unpackBundledStandardModels(onProgress)
         } else {
-            downloadMissingModels(onProgress)
+            downloadMissingModelsDetailed(onProgress)
         }
     }
 
     private suspend fun unpackBundledStandardModels(
-        onProgress: (completedFiles: Int, totalFiles: Int, fileProgress: Float, fileName: String) -> Unit
+        onProgress: (ModelTransferProgress) -> Unit
     ) = withContext(Dispatchers.IO) {
-        cleanupTempFiles()
+        cleanupTempFilesForAssets(requiredAssets)
         val freeMb = availableStorageMb()
         check(freeMb >= MIN_REQUIRED_STD_STORAGE_MB) {
             "Need at least $MIN_REQUIRED_STD_STORAGE_MB MB free storage to unpack models (only $freeMb MB available)"
         }
 
+        val verifiedManifest = readManifest(standardManifestFile)
         requiredAssets.forEachIndexed { index, asset ->
+            currentCoroutineContext().ensureActive()
             val target = File(modelsDir, asset.relativePath)
-            if (target.exists() && target.length() > 0L) {
+            if (isAssetPresentAndConsistent(target, asset, verifiedManifest)) {
                 withContext(Dispatchers.Main) {
-                    onProgress(index + 1, requiredAssets.size, 1f, target.name)
+                    onProgress(ModelTransferProgress(index + 1, requiredAssets.size, 1f, target.name))
                 }
                 return@forEachIndexed
             }
@@ -177,6 +218,7 @@ class ModelDownloader(context: Context) {
                 appContext.assets.open(assetPath).use { input ->
                     temp.outputStream().use { out ->
                         while (true) {
+                            currentCoroutineContext().ensureActive()
                             val n = input.read(buf)
                             if (n <= 0) break
                             out.write(buf, 0, n)
@@ -186,7 +228,16 @@ class ModelDownloader(context: Context) {
                                 lastUiUpdateMs = now
                                 val frac = (copied.toFloat() / totalBytes).coerceIn(0f, 1f)
                                 withContext(Dispatchers.Main) {
-                                    onProgress(index, requiredAssets.size, frac, target.name)
+                                    onProgress(
+                                        ModelTransferProgress(
+                                            completedFiles = index,
+                                            totalFiles = requiredAssets.size,
+                                            fileProgress = frac,
+                                            fileName = target.name,
+                                            bytesTransferred = copied,
+                                            totalBytes = totalBytes
+                                        )
+                                    )
                                 }
                             }
                         }
@@ -198,28 +249,47 @@ class ModelDownloader(context: Context) {
                     "Failed to unpack ${asset.relativePath}"
                 }
                 withContext(Dispatchers.Main) {
-                    onProgress(index + 1, requiredAssets.size, 1f, target.name)
+                    onProgress(
+                        ModelTransferProgress(
+                            completedFiles = index + 1,
+                            totalFiles = requiredAssets.size,
+                            fileProgress = 1f,
+                            fileName = target.name,
+                            bytesTransferred = copied,
+                            totalBytes = totalBytes
+                        )
+                    )
                 }
-            } catch (e: Exception) {
-                temp.delete()
+            } catch (e: Throwable) {
+                runCatching { temp.delete() }
                 throw e
             }
         }
 
+        writeManifest(requiredAssets, standardManifestFile)
         cleanupLegacyModelDirs()
     }
 
     suspend fun downloadMissingModels(
         onProgress: (completedFiles: Int, totalFiles: Int, fileProgress: Float, fileName: String) -> Unit
     ) {
+        downloadMissingModelsDetailed { p ->
+            onProgress(p.completedFiles, p.totalFiles, p.fileProgress, p.fileName)
+        }
+    }
+
+    suspend fun downloadMissingModelsDetailed(
+        onProgress: (ModelTransferProgress) -> Unit
+    ) {
         if (!areModelsReady()) {
-            cleanupTempFiles()
+            cleanupTempFilesForAssets(requiredAssets)
             val freeMb = availableStorageMb()
             check(freeMb >= MIN_REQUIRED_STD_STORAGE_MB) {
                 "Need at least $MIN_REQUIRED_STD_STORAGE_MB MB free storage (only $freeMb MB available)"
             }
         }
-        downloadAssetList(requiredAssets, onProgress)
+        downloadAssetList(requiredAssets, standardManifestFile, onProgress)
+        writeManifest(requiredAssets, standardManifestFile)
         cleanupLegacyModelDirs()
     }
 
@@ -236,39 +306,143 @@ class ModelDownloader(context: Context) {
     suspend fun downloadHeavyModel(
         onProgress: (completedFiles: Int, totalFiles: Int, fileProgress: Float, fileName: String) -> Unit
     ) {
+        downloadHeavyModelDetailed { p ->
+            onProgress(p.completedFiles, p.totalFiles, p.fileProgress, p.fileName)
+        }
+    }
+
+    suspend fun downloadHeavyModelDetailed(
+        onProgress: (ModelTransferProgress) -> Unit
+    ) {
         if (!isHeavyModelReady()) {
-            cleanupTempFiles()
+            cleanupTempFilesForAssets(heavyAsrAssets)
             val freeMb = availableStorageMb()
             check(freeMb >= MIN_REQUIRED_HEAVY_STORAGE_MB) {
                 "Need at least $MIN_REQUIRED_HEAVY_STORAGE_MB MB free storage (only $freeMb MB available)"
             }
         }
-        downloadAssetList(heavyAsrAssets, onProgress)
+        downloadAssetList(heavyAsrAssets, heavyManifestFile, onProgress)
+        writeManifest(heavyAsrAssets, heavyManifestFile)
     }
 
-    private fun cleanupTempFiles() {
+    fun cleanupTempFilesForAssets(assets: List<ModelAsset>) {
+        assets.forEach { asset ->
+            val target = File(modelsDir, asset.relativePath)
+            val temp = File(target.parentFile, "${target.name}.tmp")
+            if (temp.exists()) {
+                runCatching { temp.delete() }
+            }
+        }
+    }
+
+    private fun verifyAssetSuite(assets: List<ModelAsset>, manifestFile: File): Boolean {
+        val manifest = readManifest(manifestFile)
+        return assets.all { asset ->
+            val f = File(modelsDir, asset.relativePath)
+            val ok = isAssetPresentAndConsistent(f, asset, manifest)
+            if (!ok && f.exists()) {
+                com.drift.recorder.data.DriftLog.w(
+                    "ModelDownload",
+                    "Asset failed integrity check: ${asset.relativePath} actualBytes=${f.length()} expected=${manifest[asset.relativePath]?.first}"
+                )
+            }
+            ok
+        }
+    }
+
+    private fun isAssetPresentAndConsistent(
+        target: File,
+        asset: ModelAsset,
+        manifest: Map<String, Pair<Long, String>>
+    ): Boolean = isAssetConsistent(
+        exists = target.exists(),
+        actualLength = if (target.exists()) target.length() else 0L,
+        expectedSha256 = asset.expectedSha256,
+        manifestEntry = manifest[asset.relativePath]
+    )
+
+    private fun readManifest(manifestFile: File): Map<String, Pair<Long, String>> {
+        if (!manifestFile.exists()) return emptyMap()
+        return runCatching { parseManifestContent(manifestFile.readText()) }.getOrDefault(emptyMap())
+    }
+
+    private fun writeManifest(assets: List<ModelAsset>, manifestFile: File) {
         runCatching {
-            modelsDir.walkBottomUp()
-                .filter { it.isFile && it.name.endsWith(".tmp") }
-                .forEach { it.delete() }
+            val entries = assets.map { asset ->
+                val f = File(modelsDir, asset.relativePath)
+                Triple(asset.relativePath, f.length(), asset.expectedSha256)
+            }
+            val content = formatManifestContent(entries)
+            val tmp = File(manifestFile.parentFile, "${manifestFile.name}.tmp")
+            tmp.writeText(content)
+            if (manifestFile.exists()) manifestFile.delete()
+            tmp.renameTo(manifestFile)
         }
     }
 
     companion object {
         const val MIN_REQUIRED_STD_STORAGE_MB = 950L
         const val MIN_REQUIRED_HEAVY_STORAGE_MB = 1500L
-        const val MIN_RECOMMENDED_HEAVY_RAM_BYTES = 3_500_000_000L
+        // FP16 Parakeet 0.6B needs ~1.6 GB native RAM; 6 GB+ total & >=1.8 GB available avoids LMK SIGKILL
+        const val MIN_RECOMMENDED_HEAVY_RAM_BYTES = 5_500_000_000L
+        const val MIN_AVAILABLE_HEAVY_RAM_BYTES = 1_800_000_000L
+        private const val STANDARD_MANIFEST_NAME = "standard.verified"
+        private const val HEAVY_MANIFEST_NAME = "heavy.verified"
+
+        internal fun formatManifestContent(entries: List<Triple<String, Long, String>>): String =
+            entries.joinToString("\n") { (path, size, sha) -> "$path=$size:$sha" }
+
+        internal fun parseManifestContent(content: String): Map<String, Pair<Long, String>> = buildMap {
+            content.lineSequence().forEach { line ->
+                val eq = line.indexOf('=')
+                if (eq <= 0) return@forEach
+                val path = line.substring(0, eq).trim()
+                val parts = line.substring(eq + 1).split(':')
+                if (parts.size == 2) {
+                    val size = parts[0].toLongOrNull() ?: return@forEach
+                    val sha = parts[1].trim()
+                    if (path.isNotEmpty() && size > 0L && sha.isNotEmpty()) {
+                        put(path, size to sha)
+                    }
+                }
+            }
+        }
+
+        internal fun isAssetConsistent(
+            exists: Boolean,
+            actualLength: Long,
+            expectedSha256: String,
+            manifestEntry: Pair<Long, String>?
+        ): Boolean {
+            if (!exists || actualLength <= 0L) return false
+            if (manifestEntry == null) return true // Backwards-compatible with pre-manifest installs
+            val (expectedSize, recordedHash) = manifestEntry
+            return actualLength == expectedSize &&
+                recordedHash.equals(expectedSha256, ignoreCase = true)
+        }
     }
 
     private suspend fun downloadAssetList(
         assets: List<ModelAsset>,
-        onProgress: (completedFiles: Int, totalFiles: Int, fileProgress: Float, fileName: String) -> Unit
+        manifestFile: File,
+        onProgress: (ModelTransferProgress) -> Unit
     ) = withContext(Dispatchers.IO) {
+        val manifest = readManifest(manifestFile)
         assets.forEachIndexed { index, asset ->
+            currentCoroutineContext().ensureActive()
             val target = File(modelsDir, asset.relativePath)
-            if (target.exists() && target.length() > 0L) {
+            if (isAssetPresentAndConsistent(target, asset, manifest)) {
                 withContext(Dispatchers.Main) {
-                    onProgress(index + 1, assets.size, 1f, target.name)
+                    onProgress(
+                        ModelTransferProgress(
+                            completedFiles = index + 1,
+                            totalFiles = assets.size,
+                            fileProgress = 1f,
+                            fileName = target.name,
+                            bytesTransferred = target.length(),
+                            totalBytes = target.length()
+                        )
+                    )
                 }
                 return@forEachIndexed
             }
@@ -280,11 +454,12 @@ class ModelDownloader(context: Context) {
             val conn = (URL(asset.url).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
                 connectTimeout = 20_000
-                readTimeout = 120_000
+                readTimeout = 60_000
                 setRequestProperty("User-Agent", "Drift-Android")
             }
 
             try {
+                currentCoroutineContext().ensureActive()
                 val status = conn.responseCode
                 check(status in 200..299) {
                     "HTTP $status downloading ${asset.relativePath}"
@@ -297,6 +472,7 @@ class ModelDownloader(context: Context) {
                 conn.inputStream.use { input ->
                     temp.outputStream().use { out ->
                         while (true) {
+                            currentCoroutineContext().ensureActive()
                             val n = input.read(buf)
                             if (n <= 0) break
                             out.write(buf, 0, n)
@@ -307,13 +483,24 @@ class ModelDownloader(context: Context) {
                                 lastUiUpdateMs = now
                                 val frac = (downloaded.toFloat() / totalBytes).coerceIn(0f, 1f)
                                 withContext(Dispatchers.Main) {
-                                    onProgress(index, assets.size, frac, target.name)
+                                    onProgress(
+                                        ModelTransferProgress(
+                                            completedFiles = index,
+                                            totalFiles = assets.size,
+                                            fileProgress = frac,
+                                            fileName = target.name,
+                                            bytesTransferred = downloaded,
+                                            totalBytes = totalBytes
+                                        )
+                                    )
                                 }
                             }
                         }
+                        out.fd.sync()
                     }
                 }
 
+                currentCoroutineContext().ensureActive()
                 val actualHash = digest.digest().joinToString("") { "%02x".format(it) }
                 check(actualHash.equals(asset.expectedSha256, ignoreCase = true)) {
                     "Checksum mismatch for ${asset.relativePath}"
@@ -323,10 +510,19 @@ class ModelDownloader(context: Context) {
                     "Failed to save ${asset.relativePath}"
                 }
                 withContext(Dispatchers.Main) {
-                    onProgress(index + 1, assets.size, 1f, target.name)
+                    onProgress(
+                        ModelTransferProgress(
+                            completedFiles = index + 1,
+                            totalFiles = assets.size,
+                            fileProgress = 1f,
+                            fileName = target.name,
+                            bytesTransferred = downloaded,
+                            totalBytes = totalBytes
+                        )
+                    )
                 }
-            } catch (e: Exception) {
-                temp.delete()
+            } catch (e: Throwable) {
+                runCatching { temp.delete() }
                 throw e
             } finally {
                 conn.disconnect()

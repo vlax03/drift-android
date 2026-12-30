@@ -1184,7 +1184,8 @@ fun SettingsScreen(
                     }
                 }
 
-                // 5d. Developer / Publisher Google Sign-In Troubleshooting Info
+                // 5d. Developer / Publisher Google Sign-In & Diagnostics Log
+                var copiedDiagnosticsBanner by remember { mutableStateOf(false) }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1194,7 +1195,7 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Developer setup info (SHA-1)",
+                        text = "Developer setup & diagnostics log",
                         color = DriftColors.InkBlack.copy(alpha = 0.6f),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Medium
@@ -1209,16 +1210,49 @@ fun SettingsScreen(
                 }
 
                 AnimatedVisibility(visible = showDeveloperSetupInfo) {
-                    OAuthDeveloperSetupCard(
-                        packageName = context.packageName,
-                        appSha1 = appSha1,
-                        copiedSha1Banner = copiedSha1Banner,
-                        onCopySha1 = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("Drift APK SHA-1", appSha1))
-                            copiedSha1Banner = true
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(
+                                    ClipData.newPlainText(
+                                        "Drift Diagnostics Log",
+                                        com.drift.recorder.data.DriftLog.dumpText()
+                                    )
+                                )
+                                copiedDiagnosticsBanner = true
+                            },
+                            border = BorderStroke(1.dp, DriftColors.InkBlack),
+                            shape = RoundedCornerShape(18.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(36.dp)
+                        ) {
+                            Text(
+                                text = if (copiedDiagnosticsBanner) {
+                                    "DIAGNOSTICS LOG COPIED ✓"
+                                } else {
+                                    "COPY DIAGNOSTICS LOG (${com.drift.recorder.data.DriftLog.entryCount()})"
+                                },
+                                color = DriftColors.InkBlack,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.7.sp
+                            )
                         }
-                    )
+
+                        OAuthDeveloperSetupCard(
+                            packageName = context.packageName,
+                            appSha1 = appSha1,
+                            copiedSha1Banner = copiedSha1Banner,
+                            onCopySha1 = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("Drift APK SHA-1", appSha1))
+                                copiedSha1Banner = true
+                            }
+                        )
+                    }
                 }
             }
         }

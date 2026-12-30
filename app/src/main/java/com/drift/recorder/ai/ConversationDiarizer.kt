@@ -1,10 +1,8 @@
 package com.drift.recorder.ai
 
+import com.drift.recorder.data.DriftLog
 import com.drift.recorder.data.SegmentEntity
 import com.k2fsa.sherpa.onnx.FastClusteringConfig
-import com.k2fsa.sherpa.onnx.OfflineModelConfig
-import com.k2fsa.sherpa.onnx.OfflineRecognizer
-import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OfflineSpeakerDiarization
 import com.k2fsa.sherpa.onnx.OfflineSpeakerDiarizationConfig
 import com.k2fsa.sherpa.onnx.OfflineSpeakerSegmentationModelConfig
@@ -13,8 +11,11 @@ import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiser
 import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserConfig
 import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserModelConfig
 import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserVoxLockModelConfig
-import com.k2fsa.sherpa.onnx.OfflineTransducerModelConfig
+import com.k2fsa.sherpa.onnx.SileroVadModelConfig
+import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
+import com.k2fsa.sherpa.onnx.Vad
+import com.k2fsa.sherpa.onnx.VadModelConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -36,18 +37,20 @@ data class SpeakerTurn(
  *
  * 1. Pyannote Segmentation 3.0 + 3D-Speaker ERes2Net EN + Global FastClustering:
  *    - Excludes overlapped frames before computing voiceprints (prevents 2 speakers becoming 5).
- *    - Clusters globally across the recording with complete-linkage cosine distance (0.68 threshold,
- *      or exact numClusters when the user sets Expected Speakers = 2/3/4).
- * 2. VoxLock Target-Speaker Voice Isolation (for overlapping speech):
+ *    - Clusters with complete-linkage cosine distance (0.68 threshold, or exact numClusters when
+ *      the user sets Expected Speakers = 2/3/4).
+ *    - Aligns local speaker IDs across 3-minute windows via [LiveSpeakerTracker] so Speaker 1
+ *      stays consistent across multi-hour recordings.
+ * 2. Energy-aware Long-Turn Splitting (`<= 18s` max):
+ *    - Prevents multi-minute monologues from being passed as a single clip to Parakeet TDT 0.6B's
+ *      quadratic self-attention encoder (which previously caused OOM kills or hangs on long clips).
+ * 3. VoxLock Target-Speaker Voice Isolation (for overlapping speech):
  *    - Extracts >= 3.2s of clean non-overlapping solo speech per speaker as a voice reference.
- *    - When two speakers talk over each other, runs VoxLock separately for each speaker to strip
- *      out the interfering voice before transcription.
- * 3. NVIDIA Parakeet TDT 0.6B v2 INT8:
- *    - Top-ranked local English ASR with full punctuation/capitalization and virtually zero
- *      repetition hallucination loops.
- * 4. Memory-safe sequential execution:
- *    - Releases Diarizer -> releases VoxLock -> loads Parakeet -> releases Parakeet
- *      so models never overlap in RAM.
+ *    - Only materializes isolated arrays for overlapping turns; non-overlapping turns are sliced
+ *      on-the-fly during ASR decoding so peak RAM stays minimal.
+ * 4. NVIDIA Parakeet TDT 0.6B v2 (Standard INT8 or Heavy FP16 when device RAM permits):
+ *    - Memory-safe sequential execution: Diarizer -> Aligner -> VoxLock -> Parakeet so large
+ *      ONNX graphs never overlap in RAM.
  */
 class ConversationDiarizer(
     private val modelsDir: File,
@@ -64,75 +67,152 @@ class ConversationDiarizer(
         enableSpeakerId: Boolean,
         isolateOverlappingSpeech: Boolean,
         useHeavyAsrModel: Boolean = false,
+        hasAvailableRamForHeavy: Boolean = true,
+        speakerTracker: LiveSpeakerTracker? = null,
+        alignSpeakersAcrossWindows: Boolean = false,
+        onProgress: (stage: String, fraction: Float) -> Unit = { _, _ -> },
         isCancelled: () -> Boolean
     ): Pair<Boolean, List<SegmentEntity>> = withContext(Dispatchers.Default) {
         if (samples.isEmpty()) return@withContext true to emptyList()
         if (isCancelled()) return@withContext false to emptyList()
 
-        // Stage 1: Pyannote 3.0 + 3D-Speaker ERes2Net global diarization
+        val sid = DriftLog.shortId(sessionId)
+        val audioSec = samples.size / SAMPLE_RATE.toFloat()
+        val t0 = System.currentTimeMillis()
+
+        // Stage 1: Pyannote 3.0 + 3D-Speaker ERes2Net diarization
+        onProgress("Identifying speakers...", 0.05f)
         val rawTurns: List<SpeakerTurn> = if (enableSpeakerId) {
             runPyannoteDiarization(samples, expectedSpeakers)
         } else {
             emptyList()
         }
+        val tDiar = System.currentTimeMillis()
         if (isCancelled()) return@withContext false to emptyList()
 
         // Fallback to Silero VAD turns if Pyannote produced nothing (e.g. very short clip) or speakerId off
-        val turns = if (rawTurns.isNotEmpty()) {
+        val usedVadFallback = rawTurns.isEmpty()
+        val mergedTurns = if (!usedVadFallback) {
             markOverlappingTurns(mergeAdjacentSameSpeakerTurns(rawTurns))
         } else {
             buildVadFallbackTurns(samples)
         }
-        if (turns.isEmpty()) return@withContext true to emptyList()
+        if (mergedTurns.isEmpty()) {
+            DriftLog.i("Diarizer", "rec=$sid audio=%.1fs produced 0 speech turns (vadFallback=$usedVadFallback)".format(audioSec))
+            return@withContext true to emptyList()
+        }
 
-        // Stage 2: Extract audio slice per turn; isolate overlapping turns with VoxLock
-        val preparedClips = prepareTurnClips(
+        // Optional Stage 1b: Align local window speaker IDs against global centroids on multi-window files
+        val alignedTurns = if (enableSpeakerId && alignSpeakersAcrossWindows && speakerTracker != null && !usedVadFallback) {
+            onProgress("Matching speakers...", 0.25f)
+            alignTurnsToGlobalSpeakers(samples, mergedTurns, speakerTracker, isCancelled)
+                ?: return@withContext false to emptyList()
+        } else {
+            mergedTurns
+        }
+        if (isCancelled()) return@withContext false to emptyList()
+
+        // CRITICAL: Split any single long turn (>18s) at natural low-energy pauses so neither
+        // VoxLock nor Parakeet TDT's O(T^2) Conformer encoder ever receives a multi-minute clip.
+        val maxPreSplitSec = alignedTurns.maxOfOrNull { it.endSec - it.startSec } ?: 0f
+        val turns = splitLongTurns(
+            turns = alignedTurns,
+            samples = samples,
+            sampleRate = SAMPLE_RATE,
+            maxTurnSec = MAX_ASR_TURN_SEC
+        )
+        if (turns.isEmpty()) return@withContext true to emptyList()
+        val maxPostSplitSec = turns.maxOfOrNull { it.endSec - it.startSec } ?: 0f
+        val overlapCount = turns.count { it.hasOverlap }
+        DriftLog.i(
+            "Diarizer",
+            "rec=$sid audio=%.1fs raw=${rawTurns.size} merged=${mergedTurns.size} split=${turns.size} maxTurn=%.1fs->%.1fs overlaps=$overlapCount vadFallback=$usedVadFallback diarMs=${tDiar - t0}"
+                .format(audioSec, maxPreSplitSec, maxPostSplitSec)
+        )
+
+        // Stage 2: Isolate ONLY overlapping turns via VoxLock (non-overlapping turns slice on-the-fly)
+        val tVoxStart = System.currentTimeMillis()
+        onProgress("Preparing audio segments...", 0.32f)
+        val isolatedOverlapClips = prepareOverlappingClips(
             samples = samples,
             turns = turns,
             isolateOverlappingSpeech = isolateOverlappingSpeech && enableSpeakerId,
+            onProgress = { frac -> onProgress("Isolating overlapping voices...", 0.32f + frac * 0.13f) },
             isCancelled = isCancelled
         ) ?: return@withContext false to emptyList()
+        if (isolatedOverlapClips.isNotEmpty()) {
+            DriftLog.i("Diarizer", "rec=$sid voxlock isolated=${isolatedOverlapClips.size} turns in ${System.currentTimeMillis() - tVoxStart}ms")
+        }
+        if (isCancelled()) return@withContext false to emptyList()
 
-        // Stage 3: Transcribe every clean / voice-isolated clip with Parakeet TDT 0.6B v2 (FP16 or INT8)
-        val parakeetDir = File(modelsDir, "parakeet")
-        val fp16Dir = File(modelsDir, "parakeet_fp16")
-        val wantFp16 = useHeavyAsrModel &&
-            File(fp16Dir, "encoder.fp16.onnx").exists() &&
-            File(fp16Dir, "decoder.fp16.onnx").exists() &&
-            File(fp16Dir, "joiner.fp16.onnx").exists()
-
-        val recognizer = createParakeetRecognizer(parakeetDir, fp16Dir, wantFp16)
+        // Stage 3: Transcribe every clean / voice-isolated clip with Parakeet TDT 0.6B v2
+        val tAsrStart = System.currentTimeMillis()
+        val fp16Selected = useHeavyAsrModel && hasAvailableRamForHeavy
+        if (useHeavyAsrModel && !hasAvailableRamForHeavy) {
+            DriftLog.w("Diarizer", "rec=$sid FP16 requested but available RAM is low; falling back to Standard INT8")
+        }
+        onProgress("Loading speech model...", 0.45f)
+        val recognizer = LocalSpeechEngine.createParakeetRecognizer(
+            modelsDir = modelsDir,
+            useHeavyAsrModel = useHeavyAsrModel,
+            hasAvailableRamForHeavy = hasAvailableRamForHeavy
+        )
+        val tModelLoaded = System.currentTimeMillis()
 
         val segments = mutableListOf<SegmentEntity>()
         try {
-            for (clip in preparedClips) {
+            val totalTurns = turns.size.coerceAtLeast(1)
+            turns.forEachIndexed { idx, turn ->
                 if (isCancelled()) return@withContext false to emptyList()
+
+                val isolated = isolatedOverlapClips[idx]
+                val clipSamples: FloatArray
+                val clipRate: Int
+                if (isolated != null) {
+                    clipSamples = isolated.first
+                    clipRate = isolated.second
+                } else {
+                    clipSamples = sliceTurn(samples, turn, padSec = 0.12f)
+                    clipRate = SAMPLE_RATE
+                }
+                if (clipSamples.isEmpty()) return@forEachIndexed
+
                 val stream = recognizer.createStream()
                 val text = try {
-                    stream.acceptWaveform(clip.samples, sampleRate = clip.sampleRate)
+                    stream.acceptWaveform(clipSamples, sampleRate = clipRate)
                     recognizer.decode(stream)
                     recognizer.getResult(stream).text.trim()
                 } finally {
                     stream.release()
                 }
 
-                if (text.isEmpty()) continue
+                // Release isolated buffer immediately once decoded
+                isolatedOverlapClips.remove(idx)
 
-                val audioOffsetMs = baseAudioOffsetMs + (clip.turn.startSec * 1000f).toLong()
+                val progressFrac = 0.45f + ((idx + 1).toFloat() / totalTurns) * 0.55f
+                onProgress("Transcribing ${idx + 1}/$totalTurns...", progressFrac)
+
+                if (text.isEmpty()) return@forEachIndexed
+
+                val audioOffsetMs = baseAudioOffsetMs + (turn.startSec * 1000f).toLong()
                 val wallClockMs = resolveWallClock(audioOffsetMs, createdAtMs, timeline)
                 segments += SegmentEntity(
                     recordingId = sessionId,
                     timestampMs = audioOffsetMs,
                     wallClockMs = wallClockMs,
-                    speakerLabel = "Speaker ${clip.turn.speakerId + 1}",
+                    speakerLabel = "Speaker ${turn.speakerId + 1}",
                     originalText = text,
-                    isOverlapping = clip.turn.hasOverlap
+                    isOverlapping = turn.hasOverlap
                 )
             }
         } finally {
             recognizer.release()
         }
 
+        DriftLog.i(
+            "Diarizer",
+            "rec=$sid asrDone segs=${segments.size}/${turns.size} fp16=$fp16Selected loadMs=${tModelLoaded - tAsrStart} decodeMs=${System.currentTimeMillis() - tModelLoaded} totalMs=${System.currentTimeMillis() - t0}"
+        )
         true to segments
     }
 
@@ -148,7 +228,9 @@ class ConversationDiarizer(
             segmentation = OfflineSpeakerSegmentationModelConfig(
                 pyannote = OfflineSpeakerSegmentationPyannoteModelConfig(
                     model = segFile.absolutePath,
-                    windowShiftRatio = 0.1f
+                    // 0.25f (2.5s stride over 10s window = 75% overlap): 2.5x faster than 0.1f on
+                    // long recordings while preserving accurate speaker boundaries.
+                    windowShiftRatio = 0.25f
                 ),
                 numThreads = 2,
                 provider = "cpu"
@@ -184,14 +266,83 @@ class ConversationDiarizer(
         }.getOrDefault(emptyList())
     }
 
+    /**
+     * Extracts one representative embedding per local speaker in this window and matches them
+     * against [speakerTracker] so Speaker 1/2/3 remain consistent across all windows of a long
+     * recording. Releases the native extractor before returning.
+     */
+    private fun alignTurnsToGlobalSpeakers(
+        samples: FloatArray,
+        turns: List<SpeakerTurn>,
+        speakerTracker: LiveSpeakerTracker,
+        isCancelled: () -> Boolean
+    ): List<SpeakerTurn>? {
+        val embFile = File(modelsDir, "speaker_en_eres2net.onnx")
+        if (!embFile.exists() || embFile.length() <= 0L) return turns
+
+        val localSpeakerIds = turns.map { it.speakerId }.distinct()
+        val localEmbeddings = linkedMapOf<Int, Pair<FloatArray, Int>>()
+
+        val extractor = runCatching {
+            SpeakerEmbeddingExtractor(
+                assetManager = null,
+                config = SpeakerEmbeddingExtractorConfig(
+                    model = embFile.absolutePath,
+                    numThreads = 2,
+                    provider = "cpu"
+                )
+            )
+        }.getOrNull() ?: return turns
+
+        try {
+            for (localId in localSpeakerIds) {
+                if (isCancelled()) return null
+                // Prefer clean solo speech (min 1.0s), else fall back to longest turn for this speaker
+                val refAudio = extractCleanSpeakerReference(
+                    audio = samples,
+                    sampleRate = SAMPLE_RATE,
+                    turns = turns,
+                    targetSpeakerId = localId,
+                    minSec = 1.0f,
+                    maxSec = 6.0f
+                ) ?: turns.filter { it.speakerId == localId }
+                    .maxByOrNull { it.endSec - it.startSec }
+                    ?.let { longest ->
+                        val cappedTurn = if (longest.endSec - longest.startSec > 6.0f) {
+                            longest.copy(endSec = longest.startSec + 6.0f)
+                        } else longest
+                        sliceTurn(samples, cappedTurn, padSec = 0f)
+                    }
+                if (refAudio == null || refAudio.size < 8_000) continue
+
+                val stream = extractor.createStream()
+                val emb = try {
+                    stream.acceptWaveform(refAudio, sampleRate = SAMPLE_RATE)
+                    stream.inputFinished()
+                    if (extractor.isReady(stream)) extractor.compute(stream) else null
+                } finally {
+                    stream.release()
+                }
+                if (emb != null && emb.isNotEmpty()) {
+                    localEmbeddings[localId] = emb to refAudio.size
+                }
+            }
+        } finally {
+            runCatching { extractor.release() }
+        }
+
+        if (localEmbeddings.isEmpty()) return turns
+        val idMap = speakerTracker.alignWindowSpeakers(localEmbeddings)
+        return turns.map { t -> t.copy(speakerId = idMap[t.speakerId] ?: t.speakerId) }
+    }
+
     private fun buildVadFallbackTurns(samples: FloatArray): List<SpeakerTurn> {
-        val engine = LocalSpeechEngine(modelsDir)
         return runCatching {
             val vadPath = File(modelsDir, "silero_vad.onnx").absolutePath
-            val vad = com.k2fsa.sherpa.onnx.Vad(
+            val vad = Vad(
                 assetManager = null,
-                config = com.k2fsa.sherpa.onnx.VadModelConfig(
-                    sileroVadModelConfig = com.k2fsa.sherpa.onnx.SileroVadModelConfig(
+                config = VadModelConfig(
+                    sileroVadModelConfig = SileroVadModelConfig(
                         model = vadPath,
                         threshold = 0.5f,
                         minSilenceDuration = 0.45f,
@@ -232,45 +383,43 @@ class ConversationDiarizer(
             } finally {
                 vad.release()
             }
-        }.also { engine.release() }.getOrDefault(emptyList())
+        }.getOrDefault(emptyList())
     }
 
-    private data class PreparedClip(
-        val turn: SpeakerTurn,
-        val samples: FloatArray,
-        val sampleRate: Int
-    )
-
-    private fun prepareTurnClips(
+    /**
+     * Runs VoxLock voice isolation ONLY on overlapping turns, returning a sparse map of
+     * `turnIndex -> (isolatedSamples, sampleRate)`. Non-overlapping turns are NOT copied here,
+     * keeping peak memory overhead near zero.
+     */
+    private fun prepareOverlappingClips(
         samples: FloatArray,
         turns: List<SpeakerTurn>,
         isolateOverlappingSpeech: Boolean,
+        onProgress: (Float) -> Unit,
         isCancelled: () -> Boolean
-    ): List<PreparedClip>? {
+    ): MutableMap<Int, Pair<FloatArray, Int>>? {
+        val isolatedMap = hashMapOf<Int, Pair<FloatArray, Int>>()
+        if (!isolateOverlappingSpeech) return isolatedMap
+
         val enrollFile = File(modelsDir, "voxlock/enroll.onnx")
         val chunkFile = File(modelsDir, "voxlock/chunk_int8.onnx")
-        val canUseVoxLock = isolateOverlappingSpeech &&
-            enrollFile.exists() && enrollFile.length() > 0L &&
-            chunkFile.exists() && chunkFile.length() > 0L
-
-        val result = arrayOfNulls<PreparedClip>(turns.size)
-
-        // First slice all non-overlapping turns directly (fast, zero denoiser overhead)
-        val overlappingBySpeaker = mutableMapOf<Int, MutableList<Int>>()
-        turns.forEachIndexed { idx, turn ->
-            if (turn.hasOverlap && canUseVoxLock) {
-                overlappingBySpeaker.getOrPut(turn.speakerId) { mutableListOf() }.add(idx)
-            } else {
-                result[idx] = PreparedClip(
-                    turn = turn,
-                    samples = sliceTurn(samples, turn, padSec = 0.12f),
-                    sampleRate = SAMPLE_RATE
-                )
-            }
+        if (!enrollFile.exists() || enrollFile.length() <= 0L ||
+            !chunkFile.exists() || chunkFile.length() <= 0L
+        ) {
+            return isolatedMap
         }
 
-        // For each speaker involved in cross-talk, load VoxLock with that speaker's clean solo
-        // voiceprint, isolate their overlapping turns, then immediately release VoxLock RAM.
+        val overlappingBySpeaker = linkedMapOf<Int, MutableList<Int>>()
+        turns.forEachIndexed { idx, turn ->
+            if (turn.hasOverlap) {
+                overlappingBySpeaker.getOrPut(turn.speakerId) { mutableListOf() }.add(idx)
+            }
+        }
+        if (overlappingBySpeaker.isEmpty()) return isolatedMap
+
+        val totalOverlapTurns = overlappingBySpeaker.values.sumOf { it.size }.coerceAtLeast(1)
+        var doneTurns = 0
+
         val tmpDir = File(cacheDir, "voxlock_tmp").apply { mkdirs() }
         try {
             for ((speakerId, turnIndices) in overlappingBySpeaker) {
@@ -282,16 +431,9 @@ class ConversationDiarizer(
                     turns = turns,
                     targetSpeakerId = speakerId
                 )
-
                 if (refSamples == null) {
-                    // Not enough clean solo speech (>=3.2s) to enroll this speaker -> fallback to raw slice
-                    for (idx in turnIndices) {
-                        result[idx] = PreparedClip(
-                            turn = turns[idx],
-                            samples = sliceTurn(samples, turns[idx], padSec = 0.12f),
-                            sampleRate = SAMPLE_RATE
-                        )
-                    }
+                    doneTurns += turnIndices.size
+                    onProgress(doneTurns.toFloat() / totalOverlapTurns)
                     continue
                 }
 
@@ -319,17 +461,16 @@ class ConversationDiarizer(
 
                     for (idx in turnIndices) {
                         if (isCancelled()) return null
-                        val turn = turns[idx]
-                        val rawClip = sliceTurn(samples, turn, padSec = 0.15f)
+                        val rawClip = sliceTurn(samples, turns[idx], padSec = 0.15f)
                         val isolated = if (denoiser != null && rawClip.isNotEmpty()) {
                             runCatching { denoiser.run(rawClip, SAMPLE_RATE) }.getOrNull()
                         } else null
 
-                        result[idx] = if (isolated != null && isolated.samples.isNotEmpty()) {
-                            PreparedClip(turn, isolated.samples, isolated.sampleRate)
-                        } else {
-                            PreparedClip(turn, rawClip, SAMPLE_RATE)
+                        if (isolated != null && isolated.samples.isNotEmpty()) {
+                            isolatedMap[idx] = isolated.samples to isolated.sampleRate
                         }
+                        doneTurns += 1
+                        onProgress(doneTurns.toFloat() / totalOverlapTurns)
                     }
                 } finally {
                     runCatching { denoiser?.release() }
@@ -340,7 +481,7 @@ class ConversationDiarizer(
             runCatching { tmpDir.deleteRecursively() }
         }
 
-        return result.filterNotNull()
+        return isolatedMap
     }
 
     private fun sliceTurn(samples: FloatArray, turn: SpeakerTurn, padSec: Float): FloatArray {
@@ -360,44 +501,90 @@ class ConversationDiarizer(
         return entry.second + delta
     }
 
-    private fun createParakeetRecognizer(
-        parakeetDir: File,
-        fp16Dir: File,
-        wantFp16: Boolean
-    ): OfflineRecognizer {
-        if (wantFp16) {
-            try {
-                return buildParakeetRecognizer(parakeetDir, fp16Dir, useFp16 = true)
-            } catch (_: Throwable) {
-                // Gracefully fall back to Standard INT8 if device RAM is too tight for FP16
-            }
-        }
-        return buildParakeetRecognizer(parakeetDir, fp16Dir, useFp16 = false)
-    }
-
-    private fun buildParakeetRecognizer(
-        parakeetDir: File,
-        fp16Dir: File,
-        useFp16: Boolean
-    ): OfflineRecognizer = OfflineRecognizer(
-        assetManager = null,
-        config = OfflineRecognizerConfig(
-            modelConfig = OfflineModelConfig(
-                transducer = OfflineTransducerModelConfig(
-                    encoder = if (useFp16) File(fp16Dir, "encoder.fp16.onnx").absolutePath else File(parakeetDir, "encoder.int8.onnx").absolutePath,
-                    decoder = if (useFp16) File(fp16Dir, "decoder.fp16.onnx").absolutePath else File(parakeetDir, "decoder.int8.onnx").absolutePath,
-                    joiner = if (useFp16) File(fp16Dir, "joiner.fp16.onnx").absolutePath else File(parakeetDir, "joiner.int8.onnx").absolutePath
-                ),
-                tokens = File(parakeetDir, "tokens.txt").absolutePath,
-                modelType = "nemo_transducer",
-                numThreads = 3,
-                provider = "cpu"
-            )
-        )
-    )
-
     companion object {
         const val SAMPLE_RATE = 16_000
+        const val MAX_ASR_TURN_SEC = 18.0f
+
+        /**
+         * Splits any single [SpeakerTurn] longer than [maxTurnSec] into bounded sub-turns so
+         * Parakeet TDT's O(T^2) Conformer encoder and VoxLock never receive multi-minute clips.
+         *
+         * When [samples] are provided, searches for the lowest-energy 200 ms pause valley between
+         * `minChunkSec` and `maxTurnSec` so splits land cleanly between words/sentences.
+         */
+        fun splitLongTurns(
+            turns: List<SpeakerTurn>,
+            samples: FloatArray = FloatArray(0),
+            sampleRate: Int = SAMPLE_RATE,
+            maxTurnSec: Float = MAX_ASR_TURN_SEC,
+            minChunkSec: Float = 8.0f
+        ): List<SpeakerTurn> {
+            val safeMax = maxTurnSec.coerceAtLeast(2.0f)
+            val safeMin = minChunkSec.coerceIn(1.0f, safeMax * 0.75f)
+            val result = ArrayList<SpeakerTurn>(turns.size)
+
+            for (turn in turns) {
+                if (!turn.startSec.isFinite() || !turn.endSec.isFinite() || turn.endSec <= turn.startSec) {
+                    continue
+                }
+                if (turn.endSec - turn.startSec <= safeMax) {
+                    result += turn
+                    continue
+                }
+
+                var cursor = turn.startSec
+                while (turn.endSec - cursor > safeMax) {
+                    val searchStart = cursor + safeMin
+                    val searchEnd = min(cursor + safeMax, turn.endSec - 1.0f)
+                    val splitAt = if (samples.isNotEmpty() && sampleRate > 0 && searchEnd > searchStart) {
+                        findLowestEnergySplitSec(samples, sampleRate, searchStart, searchEnd)
+                    } else {
+                        cursor + safeMax
+                    }
+                    val clampedSplit = splitAt.coerceIn(cursor + 1.0f, min(cursor + safeMax, turn.endSec))
+                    result += turn.copy(startSec = cursor, endSec = clampedSplit)
+                    cursor = clampedSplit
+                }
+                if (turn.endSec - cursor > 0.15f) {
+                    result += turn.copy(startSec = cursor, endSec = turn.endSec)
+                }
+            }
+            return result
+        }
+
+        private fun findLowestEnergySplitSec(
+            samples: FloatArray,
+            sampleRate: Int,
+            searchStartSec: Float,
+            searchEndSec: Float
+        ): Float {
+            val startIdx = (searchStartSec * sampleRate).toInt().coerceIn(0, samples.size)
+            val endIdx = (searchEndSec * sampleRate).toInt().coerceIn(startIdx, samples.size)
+            val winSamples = (0.20f * sampleRate).toInt().coerceAtLeast(160) // 200 ms valley window
+            val stepSamples = (0.05f * sampleRate).toInt().coerceAtLeast(80) // 50 ms step
+            if (endIdx - startIdx <= winSamples) return searchEndSec
+
+            var bestPos = endIdx
+            var bestEnergy = Double.MAX_VALUE
+            var i = startIdx
+            while (i + winSamples <= endIdx) {
+                var sumSq = 0.0
+                // Stride by 4 samples for fast RMS envelope estimate
+                var j = i
+                val limit = i + winSamples
+                while (j < limit) {
+                    val v = samples[j].toDouble()
+                    sumSq += v * v
+                    j += 4
+                }
+                if (sumSq < bestEnergy) {
+                    bestEnergy = sumSq
+                    bestPos = i + winSamples / 2
+                }
+                i += stepSamples
+            }
+            return bestPos.toFloat() / sampleRate.toFloat()
+        }
 
         /**
          * Remaps speaker IDs chronologically (first speaker heard = Speaker 1), filters out
@@ -467,7 +654,8 @@ class ConversationDiarizer(
 
         /**
          * Collects strictly non-overlapping solo speech belonging to targetSpeakerId for VoxLock
-         * voice enrollment. Returns null if fewer than minSec seconds of clean solo speech exist.
+         * voice enrollment or speaker embedding alignment. Returns null if fewer than minSec
+         * seconds of clean solo speech exist.
          */
         fun extractCleanSpeakerReference(
             audio: FloatArray,

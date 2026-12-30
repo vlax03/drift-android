@@ -1012,4 +1012,163 @@ class DriftSmokeTest {
         // Newer recording appears before older recording in the index table
         assertTrue(populatedGuide.indexOf("Site Walkthrough") < populatedGuide.indexOf("Budget \\| Q1"))
     }
+
+    @Test
+    fun diarizerSplitsSevenMinuteMonologueAtNaturalPausesUnderMaxAsrLimit() {
+        // 1. A 7-minute (420s) uninterrupted turn must be split into chunks <= 18s
+        val monologue = listOf(SpeakerTurn(0f, 420f, speakerId = 0, hasOverlap = false))
+        val split = ConversationDiarizer.splitLongTurns(monologue, maxTurnSec = 18.0f)
+        assertTrue("Expected at least 23 chunks for 7-min monologue, got ${split.size}", split.size >= 23)
+        assertEquals(0f, split.first().startSec, 0.001f)
+        assertEquals(420f, split.last().endSec, 0.001f)
+        for (i in split.indices) {
+            val dur = split[i].endSec - split[i].startSec
+            assertTrue("Chunk $i exceeded 18s cap: $dur", dur <= 18.01f)
+            assertTrue("Chunk $i too tiny: $dur", dur > 0.15f)
+            assertEquals(0, split[i].speakerId)
+            if (i > 0) {
+                assertEquals(split[i - 1].endSec, split[i].startSec, 0.001f)
+            }
+        }
+
+        // 2. Energy-aware split lands inside a quiet pause valley (~13.5s..14.5s) of a 26s turn
+        val sr = 16_000
+        val audio = FloatArray(26 * sr) { idx ->
+            val sec = idx.toFloat() / sr
+            if (sec in 13.5f..14.5f) 0.0005f else 0.35f
+        }
+        val energySplit = ConversationDiarizer.splitLongTurns(
+            turns = listOf(SpeakerTurn(0f, 26f, speakerId = 1)),
+            samples = audio,
+            sampleRate = sr,
+            maxTurnSec = 18.0f,
+            minChunkSec = 8.0f
+        )
+        assertEquals(2, energySplit.size)
+        assertTrue(
+            "Expected split inside quiet valley 13.4..14.6s, got ${energySplit[0].endSec}",
+            energySplit[0].endSec in 13.4f..14.6f
+        )
+    }
+
+    @Test
+    fun crossWindowSpeakerAlignmentPreservesSpeakerIdsAcrossWindowsAndCheckpointRestore() {
+        val tracker = LiveSpeakerTracker(matchThreshold = 0.40f, expectedSpeakers = 2)
+        val alexEmb1 = floatArrayOf(1.0f, 0.1f, 0.0f, 0.0f)
+        val jordanEmb1 = floatArrayOf(0.0f, 0.0f, 1.0f, 0.1f)
+
+        // Window 1: Alex is local 0, Jordan is local 1
+        val win1Map = tracker.alignWindowSpeakers(
+            mapOf(
+                0 to (alexEmb1 to 48_000),
+                1 to (jordanEmb1 to 48_000)
+            )
+        )
+        assertEquals(0, win1Map[0])
+        assertEquals(1, win1Map[1])
+
+        // Simulate checkpoint save & restore into a brand new tracker instance
+        val (centroids, counts) = tracker.snapshotClusters()
+        val restored = LiveSpeakerTracker(matchThreshold = 0.40f, expectedSpeakers = 2)
+        restored.restoreClusters(centroids, counts)
+
+        // Window 2: Jordan speaks first (local 0), Alex speaks second (local 1)
+        val jordanEmb2 = floatArrayOf(0.05f, 0.0f, 0.95f, 0.25f)
+        val alexEmb2 = floatArrayOf(0.92f, 0.28f, 0.05f, 0.0f)
+        val win2Map = restored.alignWindowSpeakers(
+            mapOf(
+                0 to (jordanEmb2 to 48_000),
+                1 to (alexEmb2 to 48_000)
+            )
+        )
+        assertEquals(1, win2Map[0]) // Jordan stays global Speaker 2 (id=1)
+        assertEquals(0, win2Map[1]) // Alex stays global Speaker 1 (id=0)
+        assertEquals(2, restored.speakerCount())
+    }
+
+    @Test
+    fun windowedTranscriptionCountModelLockStateAndProgressTrackerWorkCorrectly() {
+        // 3-minute window partitioning for short & long recordings
+        val winSamples = ChargingTranscriptionWorker.WINDOW_MAX_SAMPLES
+        assertEquals(1, ChargingTranscriptionWorker.computeWindowCount(0L, winSamples))
+        assertEquals(1, ChargingTranscriptionWorker.computeWindowCount(60L * 16_000L, winSamples))
+        assertEquals(3, ChargingTranscriptionWorker.computeWindowCount(7L * 60L * 16_000L, winSamples))
+        assertEquals(3, ChargingTranscriptionWorker.computeWindowCount(9L * 60L * 16_000L, winSamples))
+        assertEquals(4, ChargingTranscriptionWorker.computeWindowCount((9L * 60L + 1L) * 16_000L, winSamples))
+
+        // ModelManagerState lock flags and human-readable byte sizing
+        assertFalse(com.drift.recorder.ai.ModelManagerState().isBusy)
+        assertTrue(
+            com.drift.recorder.ai.ModelManagerState(
+                transferKind = com.drift.recorder.ai.ModelTransferKind.DOWNLOADING_HEAVY
+            ).isBusy
+        )
+        assertTrue(
+            com.drift.recorder.ai.ModelManagerState(
+                transferKind = com.drift.recorder.ai.ModelTransferKind.PREPARING_STANDARD
+            ).isBusy
+        )
+        assertTrue(
+            com.drift.recorder.ai.ModelManager.formatTransferSize(524_288_000L, 1_310_720_000L)
+                .contains("GB")
+        )
+
+        // TranscriptionProgressTracker isolates active recording and cleans up cleanly
+        val tracker = com.drift.recorder.ai.TranscriptionProgressTracker
+        tracker.onFinish()
+        assertFalse(tracker.isRunning)
+        tracker.onStart("rec-7min", "Long Meeting", totalWindows = 3)
+        assertTrue(tracker.isRunning)
+        assertTrue(tracker.isRecordingActive("rec-7min"))
+        assertFalse(tracker.isRecordingActive("other-rec"))
+        tracker.onProgress("other-rec", "Should Ignore", 0.9f)
+        assertEquals("Preparing audio...", tracker.state.value.stage)
+        tracker.onProgress("rec-7min", "Part 2/3 · Transcribing 5/10...", 0.55f, currentWindow = 2, totalWindows = 3)
+        assertEquals(0.55f, tracker.state.value.progress, 0.001f)
+        assertEquals(2, tracker.state.value.currentWindow)
+        tracker.onFinish("rec-7min")
+        assertFalse(tracker.isRunning)
+    }
+
+    @Test
+    fun longSevenMinuteRecordingSummarizesCleanly() {
+        val meetingMs = java.time.ZonedDateTime.of(
+            2026, 12, 30, 10, 0, 0, 0, java.time.ZoneOffset.UTC
+        ).toInstant().toEpochMilli()
+        val rec = RecordingEntity(
+            id = "rec-7min-sum",
+            title = "Seven Minute Field Walk",
+            createdAtMs = meetingMs,
+            durationMs = 420_000L,
+            speechDurationMs = 410_000L,
+            inputSource = "PHONE MIC"
+        )
+        val segments = (0 until 35).map { idx ->
+            val speaker = if (idx % 2 == 0) "Speaker 1" else "Speaker 2"
+            val text = when (idx) {
+                0 -> "We agreed to expand the loading dock canopy by twelve feet for the Q1 rollout."
+                10 -> "I'll send the revised electrical layout by Friday."
+                25 -> "Can you schedule the municipal permit review for next Monday?"
+                else -> "Segment $idx reviewing structural beam spacing, concrete footing depth, and delivery schedules."
+            }
+            SegmentEntity(
+                id = (idx + 1).toLong(),
+                recordingId = rec.id,
+                timestampMs = idx * 12_000L,
+                wallClockMs = meetingMs + idx * 12_000L,
+                speakerLabel = speaker,
+                originalText = text
+            )
+        }
+
+        val summary = com.drift.recorder.ai.LocalMeetingSummarizer.summarize(
+            recording = rec,
+            segments = segments,
+            zoneId = java.time.ZoneOffset.UTC
+        )
+        assertTrue(summary.summary.overview.isNotBlank())
+        assertTrue(summary.decisions.any { it.contains("loading dock canopy", ignoreCase = true) })
+        assertTrue(summary.actionItems.any { it.task.contains("electrical layout", ignoreCase = true) })
+        assertTrue(summary.actionItems.any { it.task.contains("permit review", ignoreCase = true) })
+    }
 }
