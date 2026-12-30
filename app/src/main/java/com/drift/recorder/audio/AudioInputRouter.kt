@@ -52,25 +52,29 @@ class AudioInputRouter(
     fun refreshBestInput(): AudioDeviceInfo? {
         val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
 
-        // Priority: USB-C Mic -> Wired Headset -> BLE Audio -> Bluetooth HFP -> Built-in Mic
-        val priorityOrder = listOf(
-            AudioDeviceInfo.TYPE_USB_HEADSET,
-            AudioDeviceInfo.TYPE_USB_DEVICE,
-            AudioDeviceInfo.TYPE_WIRED_HEADSET,
-            AudioDeviceInfo.TYPE_BLE_HEADSET,
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-            AudioDeviceInfo.TYPE_BUILTIN_MIC
-        )
+        // Priority: USB-C Mic -> Wired Headset -> BLE Audio (API 31+) -> Bluetooth HFP -> Built-in Mic
+        val priorityOrder = buildList {
+            add(AudioDeviceInfo.TYPE_USB_HEADSET)
+            add(AudioDeviceInfo.TYPE_USB_DEVICE)
+            add(AudioDeviceInfo.TYPE_WIRED_HEADSET)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(AudioDeviceInfo.TYPE_BLE_HEADSET)
+            }
+            add(AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+            add(AudioDeviceInfo.TYPE_BUILTIN_MIC)
+        }
 
         val chosen = priorityOrder.firstNotNullOfOrNull { type ->
             inputs.firstOrNull { it.type == type }
         }
 
-        val label = when (chosen?.type) {
-            AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_USB_DEVICE -> "USB-C MIC"
-            AudioDeviceInfo.TYPE_WIRED_HEADSET -> "WIRED HEADSET"
-            AudioDeviceInfo.TYPE_BLE_HEADSET -> "BLE HEADSET"
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "BT HEADSET"
+        val label = when {
+            chosen?.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                chosen?.type == AudioDeviceInfo.TYPE_USB_DEVICE -> "USB-C MIC"
+            chosen?.type == AudioDeviceInfo.TYPE_WIRED_HEADSET -> "WIRED HEADSET"
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                chosen?.type == AudioDeviceInfo.TYPE_BLE_HEADSET -> "BLE HEADSET"
+            chosen?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "BT HEADSET"
             else -> "PHONE MIC"
         }
 
@@ -84,8 +88,9 @@ class AudioInputRouter(
      */
     fun activateBluetoothRouteIfNeeded(): AudioDeviceInfo? {
         val target = _activeInput.value.deviceInfo ?: refreshBestInput() ?: return null
-        val needsCommRoute = target.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+        val isBleHeadset = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
             target.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+        val needsCommRoute = target.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || isBleHeadset
 
         if (needsCommRoute && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val commDevice = audioManager.availableCommunicationDevices.firstOrNull {

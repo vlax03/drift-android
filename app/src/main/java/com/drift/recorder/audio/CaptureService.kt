@@ -251,7 +251,7 @@ class CaptureService : Service() {
 
     private fun promoteForeground(text: String, isPaused: Boolean) {
         val notification = buildNotification(text = text, isPaused = isPaused)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             startForeground(101, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
         } else {
             startForeground(101, notification)

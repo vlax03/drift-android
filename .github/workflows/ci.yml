@@ -11,7 +11,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
+  verify:
+    name: Test, Lint, Debug & Release R8 Verification
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -26,8 +27,43 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      - name: Run unit tests
-        run: ./gradlew testDebugUnitTest
+      - name: Validate release scripts & update manifest
+        run: |
+          set -euo pipefail
+          bash -n scripts/bundle-standard-models.sh
+          jq -e '
+            (.versionCode | type == "number" and . > 0) and
+            (.versionName | type == "string" and length > 0) and
+            (.apkUrl | type == "string" and startswith("https://") and endswith(".apk")) and
+            (.sha256 | type == "string" and test("^[0-9a-fA-F]{64}$")) and
+            (.notes | type == "string" and length > 0)
+          ' web-dist/version.json > /dev/null
+          echo "web-dist/version.json schema OK"
 
-      - name: Build debug APK
+      - name: Run full unit & release-guard test suite
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Upload unit test report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-report
+          path: app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+
+      - name: Run Android Lint
+        run: ./gradlew lintDebug
+
+      - name: Upload Android Lint report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-lint-report
+          path: app/build/reports/lint-results-debug.*
+          if-no-files-found: ignore
+
+      - name: Build Debug APK
         run: ./gradlew assembleDebug
+
+      - name: Verify Release R8/ProGuard build & lintVitalRelease
+        run: ./gradlew assembleRelease
