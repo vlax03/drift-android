@@ -129,8 +129,10 @@ object TranscriptValidator {
         return false
     }
 
+    private val WORD_SPLIT_REGEX = Regex("[^a-z0-9']+")
+
     private fun tokenizeWords(text: String): List<String> =
         text.lowercase()
-            .split(Regex("[^a-z0-9']+"))
+            .split(WORD_SPLIT_REGEX)
             .filter { it.isNotEmpty() }
 }

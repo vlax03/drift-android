@@ -23,10 +23,10 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
 
@@ -70,6 +70,10 @@ class EncryptedPcmPlayer(
     val state: StateFlow<PlaybackState> = _state.asStateFlow()
 
     fun loadAndPlay(recordingId: String, durationMs: Long, startMs: Long = 0L) {
+        if (com.drift.recorder.ai.ModelManager.get(appContext).isBusy) {
+            com.drift.recorder.data.DriftLog.w("Playback", "Blocked playback for rec=${com.drift.recorder.data.DriftLog.shortId(recordingId)}: model transfer active")
+            return
+        }
         scope.launch {
             opMutex.withLock {
                 stopLocked()
@@ -310,24 +314,51 @@ class EncryptedPcmPlayer(
         tmpDir.listFiles()?.forEach { runCatching { it.delete() } }
         val tmpWav = File(tmpDir, "active.wav")
 
-        val pcmBuffer = ByteArrayOutputStream()
-        cryptoStore.openDecryptedInput(recordingId).use { input ->
-            val buf = ByteArray(16_384)
-            while (true) {
-                val n = input.read(buf)
-                if (n <= 0) break
-                pcmBuffer.write(buf, 0, n)
+        // Stream directly to disk in 16 KB chunks (O(1) RAM) instead of buffering the entire
+        // recording into Java heap via ByteArrayOutputStream (which can OOM on 1-hour files).
+        var totalWritten = 0L
+        var carryByte: Byte? = null
+        FileOutputStream(tmpWav).use { out ->
+            // Write placeholder 44-byte WAV header first
+            out.write(WavVirtualStream.buildWavHeader(0L, sampleRate))
+            cryptoStore.openDecryptedInput(recordingId).use { input ->
+                val buf = ByteArray(16_384)
+                val pairBuf = ByteArray(2)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    var offset = 0
+                    var remaining = n
+                    if (carryByte != null) {
+                        pairBuf[0] = carryByte!!
+                        pairBuf[1] = buf[0]
+                        out.write(pairBuf, 0, 2)
+                        totalWritten += 2L
+                        carryByte = null
+                        offset = 1
+                        remaining -= 1
+                    }
+                    val evenLen = remaining and -2
+                    if (evenLen > 0) {
+                        out.write(buf, offset, evenLen)
+                        totalWritten += evenLen.toLong()
+                    }
+                    if (remaining > evenLen) {
+                        carryByte = buf[offset + evenLen]
+                    }
+                }
             }
         }
-        val rawPcm = pcmBuffer.toByteArray()
-        val alignedLen = (rawPcm.size and -2).toLong()
-        if (alignedLen < 2L) {
+
+        if (totalWritten < 2L) {
+            runCatching { tmpWav.delete() }
             error("Audio file is empty")
         }
 
-        FileOutputStream(tmpWav).use { out ->
-            out.write(WavVirtualStream.buildWavHeader(alignedLen, sampleRate))
-            out.write(rawPcm, 0, alignedLen.toInt())
+        // Patch final WAV header with exact aligned PCM byte length
+        java.io.RandomAccessFile(tmpWav, "rw").use { raf ->
+            raf.seek(0L)
+            raf.write(WavVirtualStream.buildWavHeader(totalWritten, sampleRate))
         }
 
         val fis = FileInputStream(tmpWav)
@@ -338,7 +369,7 @@ class EncryptedPcmPlayer(
         try {
             mp.setDataSource(fis.fd)
             mp.prepare()
-            return Triple(mp, fis, alignedLen)
+            return Triple(mp, fis, totalWritten)
         } catch (e: Exception) {
             runCatching { mp.release() }
             runCatching { fis.close() }

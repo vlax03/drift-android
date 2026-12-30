@@ -155,8 +155,20 @@ interface DriftDao {
     @Query("SELECT * FROM segments WHERE recordingId = :recordingId ORDER BY timestampMs ASC, id ASC")
     suspend fun getSegmentsOnce(recordingId: String): List<SegmentEntity>
 
+    @Query("SELECT * FROM segments ORDER BY timestampMs ASC, id ASC")
+    suspend fun getAllSegmentsOnce(): List<SegmentEntity>
+
+    @Query("SELECT * FROM segments WHERE recordingId IN (:recordingIds) ORDER BY timestampMs ASC, id ASC")
+    suspend fun getSegmentsForRecordings(recordingIds: List<String>): List<SegmentEntity>
+
     @Query("SELECT * FROM recordings WHERE id = :id LIMIT 1")
     suspend fun getRecordingById(id: String): RecordingEntity?
+
+    @Query("SELECT * FROM recordings WHERE transcriptionStatus = 'TRANSCRIBING'")
+    suspend fun getStuckTranscribingRecordings(): List<RecordingEntity>
+
+    @Query("SELECT * FROM recordings WHERE transcriptionStatus = 'RECORDING'")
+    suspend fun getOrphanedActiveRecordings(): List<RecordingEntity>
 
     @Query("SELECT * FROM meeting_summaries WHERE recordingId = :recordingId LIMIT 1")
     fun observeSummary(recordingId: String): Flow<MeetingSummaryEntity?>
@@ -267,6 +279,9 @@ interface DriftDao {
 
     @Query("UPDATE recordings SET transcriptionStatus = :status WHERE id = :id")
     suspend fun updateStatus(id: String, status: String)
+
+    @Query("UPDATE recordings SET transcriptionStatus = :status, validationSummary = :summary WHERE id = :id")
+    suspend fun updateStatusWithSummary(id: String, status: String, summary: String?)
 
     @Query("UPDATE recordings SET syncStatus = :syncStatus, syncedAtMs = :syncedAtMs WHERE id = :id")
     suspend fun updateSyncStatus(id: String, syncStatus: String, syncedAtMs: Long?)

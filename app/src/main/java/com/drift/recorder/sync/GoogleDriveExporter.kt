@@ -94,7 +94,7 @@ object GoogleDriveExporter {
             val recs = dao.getAllRecordingsOnce()
             val sums = dao.getAllSummariesOnce().associateBy { it.recordingId }
             val acts = dao.getAllActionItemsOnce().groupBy { it.recordingId }
-            val segs = recs.associate { it.id to dao.getSegmentsOnce(it.id) }
+            val segs = dao.getAllSegmentsOnce().groupBy { it.recordingId }
             TranscriptExporter.formatBatchStructuredTxt(recs, sums, acts, segs) to recs.size
         }
         val dateSlug = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
@@ -169,7 +169,7 @@ object GoogleDriveExporter {
                 val sums = dao.getAllSummariesOnce().associateBy { it.recordingId }
                 val allActs = dao.getAllActionItemsOnce()
                 val actsByRec = allActs.groupBy { it.recordingId }
-                val segsByRec = recs.associate { it.id to dao.getSegmentsOnce(it.id) }
+                val segsByRec = dao.getAllSegmentsOnce().groupBy { it.recordingId }
 
                 val meetingsCsv = TranscriptExporter.formatMeetingsSummaryCsv(recs, sums, actsByRec)
                 val actionsCsv = TranscriptExporter.formatActionItemsCsv(recs.associateBy { it.id }, allActs)

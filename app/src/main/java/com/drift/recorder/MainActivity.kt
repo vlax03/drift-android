@@ -36,17 +36,13 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,13 +57,13 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.drift.recorder.ai.ChargingTranscriptionWorker
 import com.drift.recorder.ai.LocalMeetingSummarizer
-import com.drift.recorder.ai.ModelDownloader
+import com.drift.recorder.ai.ModelManager
+import com.drift.recorder.ai.TranscriptionProgressTracker
 import com.drift.recorder.audio.AudioCuePlayer
 import com.drift.recorder.audio.CaptureService
 import com.drift.recorder.audio.CaptureState
 import com.drift.recorder.audio.EncryptedPcmPlayer
 import com.drift.recorder.data.DeviceConditionChecker
-import com.drift.recorder.data.DeviceConditions
 import com.drift.recorder.data.DriftDatabase
 import com.drift.recorder.data.DriftSettings
 import com.drift.recorder.data.DriftSettingsStore
@@ -83,13 +79,17 @@ import com.drift.recorder.sync.GoogleDriveApiClient
 import com.drift.recorder.sync.GoogleDriveExporter
 import com.drift.recorder.sync.GoogleDriveSyncWorker
 import com.drift.recorder.sync.LaptopBridgeServer
+import com.drift.recorder.sync.SyncCoordinator
 import com.drift.recorder.sync.TranscriptExporter
 import com.drift.recorder.sync.awaitTask
 import com.drift.recorder.ui.CaptureScreen
 import com.drift.recorder.ui.DriftColors
 import com.drift.recorder.ui.GoogleDriveFolderPickerDialog
 import com.drift.recorder.ui.LibraryScreen
+import com.drift.recorder.ui.ModelTransferLockOverlay
+import com.drift.recorder.ui.PendingTranscribePrompt
 import com.drift.recorder.ui.SettingsScreen
+import com.drift.recorder.ui.TranscribeRequirementsDialog
 import com.drift.recorder.update.AppUpdater
 import com.drift.recorder.update.ReleaseInfo
 import com.google.android.gms.auth.api.identity.Identity
@@ -101,12 +101,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
-private data class PendingTranscribePrompt(
-    val recordingId: String?,
-    val title: String,
-    val conditions: DeviceConditions
-)
 
 private enum class PendingDriveAction {
     PICK_FOLDER,
@@ -139,7 +133,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var settingsStore: DriftSettingsStore
     private lateinit var cryptoStore: CryptoAudioStore
     private lateinit var player: EncryptedPcmPlayer
-    private lateinit var modelDownloader: ModelDownloader
+    private lateinit var modelManager: ModelManager
     private lateinit var appUpdater: AppUpdater
     private lateinit var laptopBridge: LaptopBridgeServer
 
@@ -154,7 +148,9 @@ class MainActivity : ComponentActivity() {
             }
             if (pendingStartCapture) {
                 pendingStartCapture = false
-                svc.startCapture()
+                if (!modelManager.isBusy) {
+                    svc.startCapture()
+                }
             }
         }
 
@@ -378,7 +374,8 @@ class MainActivity : ComponentActivity() {
                             syncToDriveWithToken(
                                 accessToken = accessToken,
                                 folderId = current.driveFolderId,
-                                folderPath = current.driveFolderPath
+                                folderPath = current.driveFolderPath,
+                                forceFullSync = true
                             )
                         }
                     }
@@ -392,7 +389,8 @@ class MainActivity : ComponentActivity() {
     private fun syncToDriveWithToken(
         accessToken: String,
         folderId: String,
-        folderPath: String
+        folderPath: String,
+        forceFullSync: Boolean = true
     ) {
         driveSyncBusyFlow.value = true
         driveStatusFlow.value = "Syncing notes & AI Setup Guide to ${folderPath.ifBlank { GoogleDriveApiClient.ROOT_FOLDER_NAME }}..."
@@ -403,7 +401,8 @@ class MainActivity : ComponentActivity() {
                 accessToken = accessToken,
                 folderId = folderId,
                 folderPath = folderPath,
-                accountEmail = accountEmail
+                accountEmail = accountEmail,
+                forceFullSync = forceFullSync
             )
             if (report.ok) {
                 settingsStore.update { cur ->
@@ -444,7 +443,7 @@ class MainActivity : ComponentActivity() {
             val recs = dao.getAllRecordingsOnce()
             val sumsById = dao.getAllSummariesOnce().associateBy { it.recordingId }
             val actsByRec = dao.getAllActionItemsOnce().groupBy { it.recordingId }
-            val segsByRec = recs.associate { it.id to dao.getSegmentsOnce(it.id) }
+            val segsByRec = dao.getAllSegmentsOnce().groupBy { it.recordingId }
             val guideText = AiHandoffGuideGenerator.generate(
                 AiHandoffContext(
                     accountEmail = current.driveAccountEmail,
@@ -509,7 +508,7 @@ class MainActivity : ComponentActivity() {
         settingsStore = DriftSettingsStore.get(this)
         cryptoStore = CryptoAudioStore.get(this)
         player = EncryptedPcmPlayer(this, cryptoStore)
-        modelDownloader = ModelDownloader(this)
+        modelManager = ModelManager.get(this)
         appUpdater = AppUpdater(this)
         laptopBridge = LaptopBridgeServer(this)
 
@@ -528,16 +527,6 @@ class MainActivity : ComponentActivity() {
         var searchQuery by remember { mutableStateOf("") }
         var expandedRecordingId by remember { mutableStateOf<String?>(null) }
 
-        var modelsReady by remember { mutableStateOf(modelDownloader.areModelsReady()) }
-        var isDownloadingModels by remember { mutableStateOf(false) }
-        var modelStatusText by remember { mutableStateOf<String?>(null) }
-        var modelProgress by remember { mutableFloatStateOf(0f) }
-
-        var heavyModelReady by remember { mutableStateOf(modelDownloader.isHeavyModelReady()) }
-        var isDownloadingHeavy by remember { mutableStateOf(false) }
-        var heavyProgress by remember { mutableFloatStateOf(0f) }
-        var heavyStatusText by remember { mutableStateOf<String?>(null) }
-
         var availableUpdate by remember { mutableStateOf<ReleaseInfo?>(null) }
         var isUpdating by remember { mutableStateOf(false) }
 
@@ -546,6 +535,8 @@ class MainActivity : ComponentActivity() {
         val capture by serviceState.collectAsState()
         val playback by player.state.collectAsState()
         val settings by settingsStore.settings.collectAsState()
+        val modelState by modelManager.state.collectAsState()
+        val transcriptionProgress by TranscriptionProgressTracker.state.collectAsState()
         val laptopBridgeState by laptopBridge.state.collectAsState()
         val autoExportStatus by autoExportStatusFlow.collectAsState()
         val driveSyncBusy by driveSyncBusyFlow.collectAsState()
@@ -558,36 +549,21 @@ class MainActivity : ComponentActivity() {
         val totalBytesFreed by db.dao().observeTotalBytesFreed().collectAsState(initial = 0L)
         val recordingSpeakers by db.dao().observeRecordingSpeakers().collectAsState(initial = emptyList())
 
-        fun prepareStandardModels() {
-            if (isDownloadingModels || modelsReady) return
-            isDownloadingModels = true
-            modelStatusText = if (modelDownloader.hasBundledStandardModels()) {
-                "Preparing built-in Standard model..."
-            } else {
-                "Downloading Standard model..."
-            }
-            uiScope.launch {
-                runCatching {
-                    modelDownloader.ensureStandardModelsReady { done, total, frac, name ->
-                        modelProgress = ((done + frac) / total.toFloat()).coerceIn(0f, 1f)
-                        modelStatusText = if (modelDownloader.hasBundledStandardModels()) {
-                            "Preparing $name ($done/$total)"
-                        } else {
-                            "Fetching $name ($done/$total)"
-                        }
-                    }
-                    modelsReady = modelDownloader.areModelsReady()
-                    modelStatusText = null
-                }.onFailure { err ->
-                    modelStatusText = "Setup failed: ${err.message}"
-                }
-                isDownloadingModels = false
+        // Immediately stop audio playback if a model download/removal begins
+        LaunchedEffect(modelState.isBusy) {
+            if (modelState.isBusy) {
+                player.stop()
+                transcribePrompt = null
             }
         }
 
         LaunchedEffect(Unit) {
-            if (!modelsReady) {
-                prepareStandardModels()
+            modelManager.refreshReadyFlags()
+            if (!modelManager.state.value.standardReady) {
+                modelManager.prepareStandardModels()
+            }
+            withContext(Dispatchers.IO) {
+                runCatching { ChargingTranscriptionWorker.recoverInterruptedSessions(this@MainActivity) }
             }
             availableUpdate = appUpdater.checkForUpdate()
         }
@@ -622,16 +598,7 @@ class MainActivity : ComponentActivity() {
         fun markPendingSyncIfEnabled(recordingId: String) {
             lifecycleScope.launch(Dispatchers.IO) {
                 db.dao().updateSyncStatus(recordingId, SyncStatus.PENDING_SYNC, null)
-                val current = settingsStore.current
-                if (current.driveAutoSyncEnabled && current.isDriveLocationReady) {
-                    GoogleDriveSyncWorker.schedule(this@MainActivity, current)
-                }
-                if (current.cloudSyncEnabled && CloudSyncWorker.isValidWebhookUrl(current.cloudSyncWebhookUrl)) {
-                    CloudSyncWorker.schedule(this@MainActivity, current)
-                }
-                if (current.autoExportFolderUri.isNotBlank()) {
-                    GoogleDriveExporter.syncToAutoExportFolder(this@MainActivity, current.autoExportFolderUri)
-                }
+                SyncCoordinator.triggerAllEnabledSyncs(this@MainActivity, settingsStore.current)
             }
         }
 
@@ -646,16 +613,7 @@ class MainActivity : ComponentActivity() {
                     db.dao().insertActionItems(res.actionItems)
                 }
                 db.dao().updateSyncStatus(rec.id, SyncStatus.PENDING_SYNC, null)
-                val current = settingsStore.current
-                if (current.driveAutoSyncEnabled && current.isDriveLocationReady) {
-                    GoogleDriveSyncWorker.schedule(this@MainActivity, current)
-                }
-                if (current.cloudSyncEnabled && CloudSyncWorker.isValidWebhookUrl(current.cloudSyncWebhookUrl)) {
-                    CloudSyncWorker.schedule(this@MainActivity, current)
-                }
-                if (current.autoExportFolderUri.isNotBlank()) {
-                    GoogleDriveExporter.syncToAutoExportFolder(this@MainActivity, current.autoExportFolderUri)
-                }
+                SyncCoordinator.triggerAllEnabledSyncs(this@MainActivity, settingsStore.current)
             }
         }
 
@@ -666,15 +624,16 @@ class MainActivity : ComponentActivity() {
             if (updated.driveAutoSyncEnabled && updated.isDriveLocationReady) {
                 GoogleDriveSyncWorker.schedule(this@MainActivity, updated)
             }
-            if (updated.autoTranscribeAfterCapture && pendingChargeCount > 0) {
+            if (updated.autoTranscribeAfterCapture && pendingChargeCount > 0 && !modelManager.isBusy) {
                 ChargingTranscriptionWorker.scheduleQueue(this@MainActivity, updated, replaceExisting = true)
             }
         }
 
-        fun requestTranscription(recordingId: String?, title: String) {
-            if (!modelDownloader.areModelsReady()) {
+        fun requestTranscription(recordingId: String?, title: String, forceRestart: Boolean = false) {
+            if (modelManager.isBusy) return
+            if (!modelManager.downloader.areModelsReady()) {
                 activeTab = 0
-                modelStatusText = "Download offline models first (~740 MB)."
+                modelManager.prepareStandardModels()
                 return
             }
             val cond = DeviceConditionChecker.check(this@MainActivity)
@@ -686,11 +645,16 @@ class MainActivity : ComponentActivity() {
                 transcribePrompt = PendingTranscribePrompt(
                     recordingId = recordingId,
                     title = title,
+                    forceRestart = forceRestart,
                     conditions = cond
                 )
             } else {
                 if (recordingId != null) {
-                    ChargingTranscriptionWorker.runNowForRecording(this@MainActivity, recordingId)
+                    ChargingTranscriptionWorker.runNowForRecording(
+                        this@MainActivity,
+                        recordingId,
+                        forceRestart = forceRestart
+                    )
                 } else {
                     ChargingTranscriptionWorker.runNow(this@MainActivity)
                 }
@@ -723,7 +687,8 @@ class MainActivity : ComponentActivity() {
                     syncToDriveWithToken(
                         accessToken = session.accessToken,
                         folderId = folderId,
-                        folderPath = folderPath
+                        folderPath = folderPath,
+                        forceFullSync = true
                     )
                 }
             )
@@ -737,9 +702,10 @@ class MainActivity : ComponentActivity() {
                 onDismiss = { transcribePrompt = null },
                 onConfirmStart = {
                     val recId = prompt.recordingId
+                    val restart = prompt.forceRestart
                     transcribePrompt = null
                     if (recId != null) {
-                        ChargingTranscriptionWorker.runNowForRecording(this@MainActivity, recId)
+                        ChargingTranscriptionWorker.runNowForRecording(this@MainActivity, recId, forceRestart = restart)
                     } else {
                         ChargingTranscriptionWorker.runNow(this@MainActivity)
                     }
@@ -747,501 +713,402 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(DriftColors.CanvasWhite)
-                .statusBarsPadding()
-        ) {
-            availableUpdate?.let { rel ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(DriftColors.IceWash)
-                        .padding(horizontal = 20.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = if (isUpdating) "Downloading v${rel.versionName}..." else "Update v${rel.versionName} available",
-                        color = DriftColors.InkBlack,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                    TextButton(
-                        enabled = !isUpdating,
-                        onClick = {
-                            isUpdating = true
-                            uiScope.launch {
-                                runCatching {
-                                    val apk = appUpdater.downloadAndVerifyApk(rel) {}
-                                    appUpdater.triggerInstall(apk)
-                                }
-                                isUpdating = false
-                            }
-                        }
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(DriftColors.CanvasWhite)
+                    .statusBarsPadding()
+            ) {
+                availableUpdate?.let { rel ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(DriftColors.IceWash)
+                            .padding(horizontal = 20.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "UPDATE",
-                            color = DriftColors.BlueInk,
+                            text = if (isUpdating) "Downloading v${rel.versionName}..." else "Update v${rel.versionName} available",
+                            color = DriftColors.InkBlack,
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Medium
                         )
+                        TextButton(
+                            enabled = !isUpdating && !modelState.isBusy,
+                            onClick = {
+                                isUpdating = true
+                                uiScope.launch {
+                                    runCatching {
+                                        val apk = appUpdater.downloadAndVerifyApk(rel) {}
+                                        appUpdater.triggerInstall(apk)
+                                    }
+                                    isUpdating = false
+                                }
+                            }
+                        ) {
+                            Text(
+                                text = "UPDATE",
+                                color = DriftColors.BlueInk,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                 }
-            }
 
-            Box(modifier = Modifier.weight(1f)) {
-                when (activeTab) {
-                    0 -> CaptureScreen(
-                        state = capture,
-                        modelsReady = modelsReady,
-                        isPreparingModels = isDownloadingModels,
-                        modelStatusText = modelStatusText,
-                        modelProgress = modelProgress,
-                        useHeavyAsrModel = settings.useHeavyAsrModel,
-                        heavyModelReady = heavyModelReady,
-                        lowRamForHeavy = remember { !modelDownloader.hasRecommendedRamForHeavyModel(this@MainActivity) },
-                        isDownloadingHeavy = isDownloadingHeavy,
-                        heavyProgress = heavyProgress,
-                        heavyStatusText = heavyStatusText,
-                        onPrepareStandardModels = ::prepareStandardModels,
-                        onSelectHeavyModel = { heavy ->
-                            applySettingsUpdate { it.copy(useHeavyAsrModel = heavy) }
-                        },
-                        onDownloadHeavyModel = {
-                            isDownloadingHeavy = true
-                            heavyStatusText = "Starting heavy model download..."
-                            uiScope.launch {
-                                runCatching {
-                                    modelDownloader.downloadHeavyModel { done, total, frac, name ->
-                                        heavyProgress = ((done + frac) / total.toFloat()).coerceIn(0f, 1f)
-                                        heavyStatusText = "Fetching $name ($done/$total)"
-                                    }
-                                    heavyModelReady = modelDownloader.isHeavyModelReady()
-                                    heavyStatusText = null
-                                }.onFailure { err ->
-                                    heavyStatusText = "Failed: ${err.message}"
+                Box(modifier = Modifier.weight(1f)) {
+                    when (activeTab) {
+                        0 -> CaptureScreen(
+                            state = capture,
+                            modelState = modelState,
+                            useHeavyAsrModel = settings.useHeavyAsrModel,
+                            lowRamForHeavy = remember { !modelManager.downloader.hasRecommendedRamForHeavyModel(this@MainActivity) },
+                            isTranscriptionRunning = transcriptionProgress.isRunning,
+                            onPrepareStandardModels = { modelManager.prepareStandardModels() },
+                            onSelectHeavyModel = { heavy ->
+                                if (!modelState.isBusy) {
+                                    applySettingsUpdate { it.copy(useHeavyAsrModel = heavy) }
                                 }
-                                isDownloadingHeavy = false
+                            },
+                            onDownloadHeavyModel = {
+                                player.stop()
+                                modelManager.startHeavyModelDownload()
+                            },
+                            onRemoveHeavyModel = {
+                                modelManager.removeHeavyModel {
+                                    applySettingsUpdate { it.copy(useHeavyAsrModel = false) }
+                                }
+                            },
+                            onStartOrTogglePause = {
+                                if (modelManager.isBusy) return@CaptureScreen
+                                if (capture.hasActiveSession) {
+                                    captureService?.togglePauseResume()
+                                } else {
+                                    requestPermissionsAndRecord()
+                                }
+                            },
+                            onFinishSession = {
+                                captureService?.finishSession()
                             }
-                        },
-                        onRemoveHeavyModel = {
-                            modelDownloader.deleteHeavyModel()
-                            heavyModelReady = false
-                            applySettingsUpdate { it.copy(useHeavyAsrModel = false) }
-                        },
-                        onStartOrTogglePause = {
-                            if (capture.hasActiveSession) {
-                                captureService?.togglePauseResume()
-                            } else {
-                                requestPermissionsAndRecord()
-                            }
-                        },
-                        onFinishSession = {
-                            captureService?.finishSession()
-                        }
-                    )
+                        )
 
-                    1 -> LibraryScreen(
-                        recordings = recordings,
-                        recordingSpeakers = recordingSpeakers,
-                        expandedRecordingId = expandedRecordingId,
-                        expandedSegments = expandedSegments,
-                        expandedSummary = expandedSummary,
-                        expandedActionItems = expandedActionItems,
-                        playback = playback,
-                        searchQuery = searchQuery,
-                        onSearchChange = { searchQuery = it },
-                        onToggleExpandRecording = { rec ->
-                            if (expandedRecordingId == rec.id) {
-                                // Second tap collapses and stops playback
-                                expandedRecordingId = null
+                        1 -> LibraryScreen(
+                            recordings = recordings,
+                            recordingSpeakers = recordingSpeakers,
+                            expandedRecordingId = expandedRecordingId,
+                            expandedSegments = expandedSegments,
+                            expandedSummary = expandedSummary,
+                            expandedActionItems = expandedActionItems,
+                            playback = playback,
+                            transcriptionProgress = transcriptionProgress,
+                            searchQuery = searchQuery,
+                            onSearchChange = { searchQuery = it },
+                            onToggleExpandRecording = { rec ->
+                                if (expandedRecordingId == rec.id) {
+                                    // Second tap collapses and stops playback
+                                    expandedRecordingId = null
+                                    if (playback.activeRecordingId == rec.id) {
+                                        player.stop()
+                                    }
+                                } else {
+                                    expandedRecordingId = rec.id
+                                    if (playback.activeRecordingId != null && playback.activeRecordingId != rec.id) {
+                                        player.stop()
+                                    }
+                                }
+                            },
+                            onCollapseExpanded = {
+                                if (expandedRecordingId != null) {
+                                    if (playback.activeRecordingId == expandedRecordingId) {
+                                        player.stop()
+                                    }
+                                    expandedRecordingId = null
+                                }
+                            },
+                            onDeleteRecording = { rec ->
+                                if (expandedRecordingId == rec.id) {
+                                    player.stop()
+                                    expandedRecordingId = null
+                                }
+                                lifecycleScope.launch {
+                                    db.dao().deleteRecording(rec.id)
+                                    cryptoStore.deleteRecording(rec.id)
+                                }
+                            },
+                            onDeleteAudioOnly = { rec ->
                                 if (playback.activeRecordingId == rec.id) {
                                     player.stop()
                                 }
-                            } else {
-                                expandedRecordingId = rec.id
-                                if (playback.activeRecordingId != null && playback.activeRecordingId != rec.id) {
-                                    player.stop()
+                                lifecycleScope.launch {
+                                    val freed = cryptoStore.deleteRecording(rec.id)
+                                    db.dao().markAudioDeletedManually(rec.id, freed)
                                 }
-                            }
-                        },
-                        onCollapseExpanded = {
-                            if (expandedRecordingId != null) {
-                                if (playback.activeRecordingId == expandedRecordingId) {
-                                    player.stop()
+                            },
+                            onTogglePlay = { rec ->
+                                if (modelManager.isBusy) return@LibraryScreen
+                                if (playback.activeRecordingId == rec.id && playback.errorMessage == null) {
+                                    player.togglePlayPause()
+                                } else if (!rec.audioDeleted && cryptoStore.hasAudioFile(rec.id)) {
+                                    player.loadAndPlay(
+                                        rec.id,
+                                        rec.speechDurationMs.takeIf { it > 0L } ?: rec.durationMs,
+                                        startMs = 0L
+                                    )
                                 }
-                                expandedRecordingId = null
-                            }
-                        },
-                        onDeleteRecording = { rec ->
-                            if (expandedRecordingId == rec.id) {
-                                player.stop()
-                                expandedRecordingId = null
-                            }
-                            lifecycleScope.launch {
-                                db.dao().deleteRecording(rec.id)
-                                cryptoStore.deleteRecording(rec.id)
-                            }
-                        },
-                        onDeleteAudioOnly = { rec ->
-                            if (playback.activeRecordingId == rec.id) {
-                                player.stop()
-                            }
-                            lifecycleScope.launch {
-                                val freed = cryptoStore.deleteRecording(rec.id)
-                                db.dao().markAudioDeletedManually(rec.id, freed)
-                            }
-                        },
-                        onTogglePlay = { rec ->
-                            if (playback.activeRecordingId == rec.id && playback.errorMessage == null) {
-                                player.togglePlayPause()
-                            } else if (!rec.audioDeleted && cryptoStore.hasAudioFile(rec.id)) {
-                                player.loadAndPlay(
-                                    rec.id,
-                                    rec.speechDurationMs.takeIf { it > 0L } ?: rec.durationMs,
-                                    startMs = 0L
-                                )
-                            }
-                        },
-                        onSeek = { rec, ms ->
-                            if (playback.activeRecordingId == rec.id && playback.errorMessage == null) {
-                                player.seekTo(ms)
-                            } else if (!rec.audioDeleted && cryptoStore.hasAudioFile(rec.id)) {
-                                player.loadAndPlay(
-                                    rec.id,
-                                    rec.speechDurationMs.takeIf { it > 0L } ?: rec.durationMs,
-                                    startMs = ms
-                                )
-                            }
-                        },
-                        onTranscribeRecording = { rec ->
-                            requestTranscription(rec.id, rec.title)
-                        },
-                        onSummarizeRecording = { rec ->
-                            summarizeRecordingLocally(rec)
-                        },
-                        onToggleActionItem = { recId, itemId, completed ->
-                            lifecycleScope.launch(Dispatchers.IO) {
-                                db.dao().setActionItemCompleted(itemId, completed)
-                                markPendingSyncIfEnabled(recId)
-                            }
-                        },
-                        onRenameSpeaker = { recId, oldLabel, newLabel ->
-                            val cleanSpeaker = InputValidator.sanitizeSpeakerName(newLabel, oldLabel)
-                            if (cleanSpeaker != oldLabel) {
+                            },
+                            onSeek = { rec, ms ->
+                                if (modelManager.isBusy) return@LibraryScreen
+                                if (playback.activeRecordingId == rec.id && playback.errorMessage == null) {
+                                    player.seekTo(ms)
+                                } else if (!rec.audioDeleted && cryptoStore.hasAudioFile(rec.id)) {
+                                    player.loadAndPlay(
+                                        rec.id,
+                                        rec.speechDurationMs.takeIf { it > 0L } ?: rec.durationMs,
+                                        startMs = ms
+                                    )
+                                }
+                            },
+                            onTranscribeRecording = { rec, forceRestart ->
+                                requestTranscription(rec.id, rec.title, forceRestart = forceRestart)
+                            },
+                            onCancelTranscription = {
+                                ChargingTranscriptionWorker.cancelPendingWork(this@MainActivity)
+                            },
+                            onSummarizeRecording = { rec ->
+                                summarizeRecordingLocally(rec)
+                            },
+                            onToggleActionItem = { recId, itemId, completed ->
                                 lifecycleScope.launch(Dispatchers.IO) {
-                                    db.dao().renameSpeaker(recId, oldLabel, cleanSpeaker)
-                                    db.dao().renameActionItemOwner(recId, oldLabel, cleanSpeaker)
-                                    // Refresh local summary if one already exists so real names appear everywhere
-                                    val rec = db.dao().getRecordingById(recId)
-                                    val existingSummary = db.dao().getSummaryOnce(recId)
-                                    if (rec != null && existingSummary != null) {
-                                        val segs = db.dao().getSegmentsOnce(recId)
-                                        if (segs.isNotEmpty()) {
-                                            val updatedSum = LocalMeetingSummarizer.summarize(rec, segs)
-                                            db.dao().upsertSummary(updatedSum.summary)
-                                        }
-                                    }
+                                    db.dao().setActionItemCompleted(itemId, completed)
                                     markPendingSyncIfEnabled(recId)
                                 }
-                            }
-                        },
-                        onUpdateTitleAndTag = { recId, title, tagLabel, tagColorHex ->
-                            val cleanTitle = InputValidator.sanitizeTitle(title, "Untitled")
-                            val cleanTag = InputValidator.sanitizeTag(tagLabel)
-                            val cleanColor = if (cleanTag != null) {
-                                InputValidator.normalizeTagColorHex(tagColorHex)
-                            } else null
-                            lifecycleScope.launch(Dispatchers.IO) {
-                                db.dao().renameRecording(recId, cleanTitle)
-                                db.dao().updateTag(recId, cleanTag, cleanColor)
-                                markPendingSyncIfEnabled(recId)
-                            }
-                        },
-                        onShareCsv = { rec, segs, sum, acts ->
-                            TranscriptExporter.shareCsvFile(this@MainActivity, rec, segs, sum, acts)
-                        },
-                        onShareAiPromptPack = { rec, segs, sum, acts ->
-                            TranscriptExporter.shareAiPromptPack(this@MainActivity, rec, segs, sum, acts)
-                        },
-                        onEmailMeeting = { rec, segs, sum, acts ->
-                            TranscriptExporter.emailSingleMeeting(this@MainActivity, rec, segs, sum, acts)
-                        },
-                        onExportFilteredBatchCsv = { filteredRecs ->
-                            lifecycleScope.launch(Dispatchers.IO) {
-                                val summariesById = db.dao().getAllSummariesOnce().associateBy { it.recordingId }
-                                val actionsByRec = db.dao().getAllActionItemsOnce().groupBy { it.recordingId }
-                                val csv = TranscriptExporter.formatMeetingsSummaryCsv(
-                                    recordings = filteredRecs,
-                                    summariesById = summariesById,
-                                    actionsByRecordingId = actionsByRec
-                                )
-                                withContext(Dispatchers.Main) {
-                                    TranscriptExporter.shareCsvContent(
-                                        context = this@MainActivity,
-                                        fileBaseName = "drift_meetings_summary",
-                                        subject = "Drift Meetings Summary (${filteredRecs.size})",
-                                        csvContent = csv,
-                                        chooserTitle = "Export Filtered Meetings CSV"
-                                    )
+                            },
+                            onRenameSpeaker = { recId, oldLabel, newLabel ->
+                                val cleanSpeaker = InputValidator.sanitizeSpeakerName(newLabel, oldLabel)
+                                if (cleanSpeaker != oldLabel) {
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        db.dao().renameSpeaker(recId, oldLabel, cleanSpeaker)
+                                        db.dao().renameActionItemOwner(recId, oldLabel, cleanSpeaker)
+                                        // Refresh local summary if one already exists so real names appear everywhere
+                                        val rec = db.dao().getRecordingById(recId)
+                                        val existingSummary = db.dao().getSummaryOnce(recId)
+                                        if (rec != null && existingSummary != null) {
+                                            val segs = db.dao().getSegmentsOnce(recId)
+                                            if (segs.isNotEmpty()) {
+                                                val updatedSum = LocalMeetingSummarizer.summarize(rec, segs)
+                                                db.dao().upsertSummary(updatedSum.summary)
+                                            }
+                                        }
+                                        markPendingSyncIfEnabled(recId)
+                                    }
                                 }
-                            }
-                        },
-                        onEmailFilteredBatch = { filteredRecs ->
-                            lifecycleScope.launch(Dispatchers.IO) {
-                                val summariesById = db.dao().getAllSummariesOnce().associateBy { it.recordingId }
-                                val actionsByRec = db.dao().getAllActionItemsOnce().groupBy { it.recordingId }
-                                val segmentsByRec = filteredRecs.associate { it.id to db.dao().getSegmentsOnce(it.id) }
-                                withContext(Dispatchers.Main) {
-                                    TranscriptExporter.emailFilteredBatch(
-                                        context = this@MainActivity,
+                            },
+                            onUpdateTitleAndTag = { recId, title, tagLabel, tagColorHex ->
+                                val cleanTitle = InputValidator.sanitizeTitle(title, "Untitled")
+                                val cleanTag = InputValidator.sanitizeTag(tagLabel)
+                                val cleanColor = if (cleanTag != null) {
+                                    InputValidator.normalizeTagColorHex(tagColorHex)
+                                } else null
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    db.dao().renameRecording(recId, cleanTitle)
+                                    db.dao().updateTag(recId, cleanTag, cleanColor)
+                                    markPendingSyncIfEnabled(recId)
+                                }
+                            },
+                            onShareCsv = { rec, segs, sum, acts ->
+                                TranscriptExporter.shareCsvFile(this@MainActivity, rec, segs, sum, acts)
+                            },
+                            onShareAiPromptPack = { rec, segs, sum, acts ->
+                                TranscriptExporter.shareAiPromptPack(this@MainActivity, rec, segs, sum, acts)
+                            },
+                            onEmailMeeting = { rec, segs, sum, acts ->
+                                TranscriptExporter.emailSingleMeeting(this@MainActivity, rec, segs, sum, acts)
+                            },
+                            onExportFilteredBatchCsv = { filteredRecs ->
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    val summariesById = db.dao().getAllSummariesOnce().associateBy { it.recordingId }
+                                    val actionsByRec = db.dao().getAllActionItemsOnce().groupBy { it.recordingId }
+                                    val csv = TranscriptExporter.formatMeetingsSummaryCsv(
                                         recordings = filteredRecs,
                                         summariesById = summariesById,
-                                        actionsByRecordingId = actionsByRec,
-                                        segmentsByRecordingId = segmentsByRec
+                                        actionsByRecordingId = actionsByRec
+                                    )
+                                    withContext(Dispatchers.Main) {
+                                        TranscriptExporter.shareCsvContent(
+                                            context = this@MainActivity,
+                                            fileBaseName = "drift_meetings_summary",
+                                            subject = "Drift Meetings Summary (${filteredRecs.size})",
+                                            csvContent = csv,
+                                            chooserTitle = "Export Filtered Meetings CSV"
+                                        )
+                                    }
+                                }
+                            },
+                            onEmailFilteredBatch = { filteredRecs ->
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    val summariesById = db.dao().getAllSummariesOnce().associateBy { it.recordingId }
+                                    val actionsByRec = db.dao().getAllActionItemsOnce().groupBy { it.recordingId }
+                                    val recIds = filteredRecs.map { it.id }
+                                    val segmentsByRec = if (recIds.isEmpty()) {
+                                        emptyMap()
+                                    } else {
+                                        db.dao().getSegmentsForRecordings(recIds).groupBy { it.recordingId }
+                                    }
+                                    withContext(Dispatchers.Main) {
+                                        TranscriptExporter.emailFilteredBatch(
+                                            context = this@MainActivity,
+                                            recordings = filteredRecs,
+                                            summariesById = summariesById,
+                                            actionsByRecordingId = actionsByRec,
+                                            segmentsByRecordingId = segmentsByRec
+                                        )
+                                    }
+                                }
+                            }
+                        )
+
+                        else -> SettingsScreen(
+                            settings = settings,
+                            pendingChargeCount = pendingChargeCount,
+                            pendingSyncCount = pendingSyncCount,
+                            totalBytesFreed = totalBytesFreed,
+                            laptopBridge = laptopBridgeState,
+                            driveSyncBusy = driveSyncBusy,
+                            driveStatusMessage = driveStatusMessage,
+                            driveNeedsOAuthSetupHint = driveNeedsOAuthSetupHint,
+                            autoExportStatus = autoExportStatus,
+                            onUpdateSettings = ::applySettingsUpdate,
+                            onTranscribeNow = {
+                                requestTranscription(null, "$pendingChargeCount pending recordings")
+                            },
+                            onSyncNow = {
+                                CloudSyncWorker.syncNow(this@MainActivity, settingsStore.current)
+                            },
+                            onConnectGoogleDrive = {
+                                launchGoogleAccountPicker()
+                            },
+                            onChooseDriveFolder = {
+                                val email = settingsStore.current.driveAccountEmail.takeIf { it.isNotBlank() }
+                                if (email == null) {
+                                    launchGoogleAccountPicker()
+                                } else {
+                                    authorizeGoogleDrive(email, PendingDriveAction.PICK_FOLDER)
+                                }
+                            },
+                            onSyncGoogleDriveNow = {
+                                val current = settingsStore.current
+                                if (current.driveAccountEmail.isBlank()) {
+                                    launchGoogleAccountPicker()
+                                } else {
+                                    authorizeGoogleDrive(current.driveAccountEmail, PendingDriveAction.SYNC_NOW)
+                                }
+                            },
+                            onOpenAiGuideInDrive = ::openAiGuideInDrive,
+                            onCopyAiGuide = ::copyAiGuideToClipboard,
+                            onDisconnectGoogleDrive = {
+                                settingsStore.update {
+                                    it.copy(
+                                        driveAccountEmail = "",
+                                        driveFolderId = "",
+                                        driveFolderPath = "",
+                                        driveMeetingsFileId = "",
+                                        driveActionsFileId = "",
+                                        driveReportFileId = "",
+                                        driveGuideFileId = ""
                                     )
                                 }
-                            }
-                        }
-                    )
-
-                    else -> SettingsScreen(
-                        settings = settings,
-                        pendingChargeCount = pendingChargeCount,
-                        pendingSyncCount = pendingSyncCount,
-                        totalBytesFreed = totalBytesFreed,
-                        laptopBridge = laptopBridgeState,
-                        driveSyncBusy = driveSyncBusy,
-                        driveStatusMessage = driveStatusMessage,
-                        driveNeedsOAuthSetupHint = driveNeedsOAuthSetupHint,
-                        autoExportStatus = autoExportStatus,
-                        onUpdateSettings = ::applySettingsUpdate,
-                        onTranscribeNow = {
-                            requestTranscription(null, "$pendingChargeCount pending recordings")
-                        },
-                        onSyncNow = {
-                            CloudSyncWorker.syncNow(this@MainActivity, settingsStore.current)
-                        },
-                        onConnectGoogleDrive = {
-                            launchGoogleAccountPicker()
-                        },
-                        onChooseDriveFolder = {
-                            val email = settingsStore.current.driveAccountEmail.takeIf { it.isNotBlank() }
-                            if (email == null) {
-                                launchGoogleAccountPicker()
-                            } else {
-                                authorizeGoogleDrive(email, PendingDriveAction.PICK_FOLDER)
-                            }
-                        },
-                        onSyncGoogleDriveNow = {
-                            val current = settingsStore.current
-                            if (current.driveAccountEmail.isBlank()) {
-                                launchGoogleAccountPicker()
-                            } else {
-                                authorizeGoogleDrive(current.driveAccountEmail, PendingDriveAction.SYNC_NOW)
-                            }
-                        },
-                        onOpenAiGuideInDrive = ::openAiGuideInDrive,
-                        onCopyAiGuide = ::copyAiGuideToClipboard,
-                        onDisconnectGoogleDrive = {
-                            settingsStore.update {
-                                it.copy(
-                                    driveAccountEmail = "",
-                                    driveFolderId = "",
-                                    driveFolderPath = "",
-                                    driveMeetingsFileId = "",
-                                    driveActionsFileId = "",
-                                    driveReportFileId = "",
-                                    driveGuideFileId = ""
-                                )
-                            }
-                            driveStatusFlow.value = "Disconnected from Google Drive"
-                            driveNeedsOAuthSetupHintFlow.value = false
-                        },
-                        onSaveMeetingsToDrive = {
-                            uiScope.launch {
-                                GoogleDriveExporter.saveMeetingsCsvToDrive(this@MainActivity)
-                            }
-                        },
-                        onSaveActionItemsToDrive = {
-                            uiScope.launch {
-                                GoogleDriveExporter.saveActionItemsCsvToDrive(this@MainActivity)
-                            }
-                        },
-                        onSaveReportToDrive = {
-                            uiScope.launch {
-                                GoogleDriveExporter.saveStructuredReportToDrive(this@MainActivity)
-                            }
-                        },
-                        onPickAutoExportFolder = {
-                            folderPickerLauncher.launch(null)
-                        },
-                        onSyncAutoExportFolderNow = {
-                            val uri = settingsStore.current.autoExportFolderUri
-                            if (uri.isNotBlank()) {
-                                autoExportStatusFlow.value = "Syncing..."
+                                driveStatusFlow.value = "Disconnected from Google Drive"
+                                driveNeedsOAuthSetupHintFlow.value = false
+                            },
+                            onSaveMeetingsToDrive = {
                                 uiScope.launch {
-                                    val res = GoogleDriveExporter.syncToAutoExportFolder(this@MainActivity, uri)
-                                    autoExportStatusFlow.value = if (res.ok) "✓ ${res.message}" else "✗ ${res.message}"
+                                    GoogleDriveExporter.saveMeetingsCsvToDrive(this@MainActivity)
                                 }
-                            }
-                        },
-                        onClearAutoExportFolder = {
-                            applySettingsUpdate {
-                                it.copy(autoExportFolderUri = "", autoExportFolderLabel = "")
-                            }
-                            autoExportStatusFlow.value = null
-                        },
-                        onTestDingDong = {
-                            uiScope.launch {
-                                AudioCuePlayer.playDing()
-                                delay(350L)
-                                AudioCuePlayer.playDong()
-                            }
-                        },
-                        onToggleLaptopBridge = { enable ->
-                            if (enable) laptopBridge.start() else laptopBridge.stop()
-                        }
-                    )
-                }
-            }
-
-            HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .height(52.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                MinimalTabButton(
-                    label = "CAPTURE",
-                    selected = activeTab == 0,
-                    modifier = Modifier.weight(1f),
-                    onClick = { activeTab = 0 }
-                )
-                MinimalTabButton(
-                    label = "LIBRARY",
-                    selected = activeTab == 1,
-                    modifier = Modifier.weight(1f),
-                    onClick = { activeTab = 1 }
-                )
-                MinimalTabButton(
-                    label = "SETTINGS",
-                    selected = activeTab == 2,
-                    modifier = Modifier.weight(1f),
-                    onClick = { activeTab = 2 }
-                )
-            }
-        }
-    }
-
-    @Composable
-    private fun TranscribeRequirementsDialog(
-        prompt: PendingTranscribePrompt,
-        settings: DriftSettings,
-        onUpdateSettings: ((DriftSettings) -> DriftSettings) -> Unit,
-        onDismiss: () -> Unit,
-        onConfirmStart: () -> Unit
-    ) {
-        val cond = prompt.conditions
-        val powerAllowed = cond.isCharging || !settings.transcribeOnlyWhenCharging
-        val wifiAllowed = cond.isOnWifi || !settings.transcribeOnlyOnWifi
-        val readyToStart = powerAllowed && wifiAllowed
-
-        AlertDialog(
-            onDismissRequest = onDismiss,
-            containerColor = DriftColors.CanvasWhite,
-            title = {
-                Text(
-                    text = "Allow settings to transcribe",
-                    color = DriftColors.InkBlack,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "${prompt.title}\n${if (cond.isCharging) "Plugged in" else "On battery"} · ${if (cond.isOnWifi) "Wi-Fi" else "Cellular / Offline"}",
-                        color = DriftColors.BlueInk,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp
-                    )
-
-                    if (!cond.isCharging) {
-                        RequirementToggleRow(
-                            title = "Allow transcription on battery",
-                            allowed = !settings.transcribeOnlyWhenCharging,
-                            onAllowedChange = { allow ->
-                                onUpdateSettings { it.copy(transcribeOnlyWhenCharging = !allow) }
-                            }
-                        )
-                    }
-
-                    if (!cond.isOnWifi) {
-                        RequirementToggleRow(
-                            title = "Allow transcription on cellular / offline",
-                            allowed = !settings.transcribeOnlyOnWifi,
-                            onAllowedChange = { allow ->
-                                onUpdateSettings { it.copy(transcribeOnlyOnWifi = !allow) }
+                            },
+                            onSaveActionItemsToDrive = {
+                                uiScope.launch {
+                                    GoogleDriveExporter.saveActionItemsCsvToDrive(this@MainActivity)
+                                }
+                            },
+                            onSaveReportToDrive = {
+                                uiScope.launch {
+                                    GoogleDriveExporter.saveStructuredReportToDrive(this@MainActivity)
+                                }
+                            },
+                            onPickAutoExportFolder = {
+                                folderPickerLauncher.launch(null)
+                            },
+                            onSyncAutoExportFolderNow = {
+                                val uri = settingsStore.current.autoExportFolderUri
+                                if (uri.isNotBlank()) {
+                                    autoExportStatusFlow.value = "Syncing..."
+                                    uiScope.launch {
+                                        val res = GoogleDriveExporter.syncToAutoExportFolder(this@MainActivity, uri)
+                                        autoExportStatusFlow.value = if (res.ok) "✓ ${res.message}" else "✗ ${res.message}"
+                                    }
+                                }
+                            },
+                            onClearAutoExportFolder = {
+                                applySettingsUpdate {
+                                    it.copy(autoExportFolderUri = "", autoExportFolderLabel = "")
+                                }
+                                autoExportStatusFlow.value = null
+                            },
+                            onTestDingDong = {
+                                uiScope.launch {
+                                    AudioCuePlayer.playDing()
+                                    delay(350L)
+                                    AudioCuePlayer.playDong()
+                                }
+                            },
+                            onToggleLaptopBridge = { enable ->
+                                if (enable) laptopBridge.start() else laptopBridge.stop()
                             }
                         )
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = readyToStart,
-                    onClick = onConfirmStart
+
+                HorizontalDivider(color = DriftColors.Hairline, thickness = 1.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .height(52.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = if (readyToStart) "START" else "ALLOW SETTINGS",
-                        color = if (readyToStart) DriftColors.BlueInk else DriftColors.InkBlack.copy(alpha = 0.35f),
-                        fontWeight = FontWeight.Bold
+                    MinimalTabButton(
+                        label = "CAPTURE",
+                        selected = activeTab == 0,
+                        enabled = !modelState.isBusy,
+                        modifier = Modifier.weight(1f),
+                        onClick = { activeTab = 0 }
+                    )
+                    MinimalTabButton(
+                        label = "LIBRARY",
+                        selected = activeTab == 1,
+                        enabled = !modelState.isBusy,
+                        modifier = Modifier.weight(1f),
+                        onClick = { activeTab = 1 }
+                    )
+                    MinimalTabButton(
+                        label = "SETTINGS",
+                        selected = activeTab == 2,
+                        enabled = !modelState.isBusy,
+                        modifier = Modifier.weight(1f),
+                        onClick = { activeTab = 2 }
                     )
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = onDismiss) {
-                    Text("CANCEL", color = DriftColors.InkBlack)
-                }
             }
-        )
-    }
 
-    @Composable
-    private fun RequirementToggleRow(
-        title: String,
-        allowed: Boolean,
-        onAllowedChange: (Boolean) -> Unit
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = title,
-                color = DriftColors.InkBlack,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(end = 8.dp)
-            )
-            Switch(
-                checked = allowed,
-                onCheckedChange = onAllowedChange,
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = DriftColors.CanvasWhite,
-                    checkedTrackColor = DriftColors.InkBlack,
-                    uncheckedThumbColor = DriftColors.InkBlack,
-                    uncheckedTrackColor = DriftColors.IceWash
+            // Full-app modal lock while Standard/Heavy model files are downloading or updating
+            if (modelState.isBusy) {
+                ModelTransferLockOverlay(
+                    modelState = modelState,
+                    onCancelDownload = { modelManager.cancelActiveTransfer() }
                 )
-            )
+            }
         }
     }
 
@@ -1249,13 +1116,14 @@ class MainActivity : ComponentActivity() {
     private fun MinimalTabButton(
         label: String,
         selected: Boolean,
+        enabled: Boolean = true,
         modifier: Modifier = Modifier,
         onClick: () -> Unit
     ) {
         Column(
             modifier = modifier
                 .fillMaxHeight()
-                .clickable(onClick = onClick),
+                .clickable(enabled = enabled, onClick = onClick),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
@@ -1277,6 +1145,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestPermissionsAndRecord() {
+        if (modelManager.isBusy) return
         val needed = mutableListOf(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             needed += Manifest.permission.BLUETOOTH_CONNECT
@@ -1297,7 +1166,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startRecordingSafely() {
-        if (!modelDownloader.areModelsReady()) return
+        if (modelManager.isBusy) return
+        if (!modelManager.downloader.areModelsReady()) return
         player.stop()
         val intent = Intent(this, CaptureService::class.java)
         ContextCompat.startForegroundService(this, intent)

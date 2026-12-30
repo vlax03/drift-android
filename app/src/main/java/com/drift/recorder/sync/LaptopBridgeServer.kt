@@ -149,7 +149,7 @@ class LaptopBridgeServer(context: Context) {
 
             when (path) {
                 "/api/data.json" -> {
-                    val segmentsByRec = recordings.associate { it.id to dao.getSegmentsOnce(it.id) }
+                    val segmentsByRec = dao.getAllSegmentsOnce().groupBy { it.recordingId }
                     val json = buildExportJson(recordings, summariesById, actionsByRec, segmentsByRec)
                     writeResponse(client, 200, "application/json; charset=utf-8", json)
                 }
@@ -188,7 +188,7 @@ class LaptopBridgeServer(context: Context) {
                 }
 
                 "/api/report.txt" -> {
-                    val segmentsByRec = recordings.associate { it.id to dao.getSegmentsOnce(it.id) }
+                    val segmentsByRec = dao.getAllSegmentsOnce().groupBy { it.recordingId }
                     val txt = TranscriptExporter.formatBatchStructuredTxt(
                         recordings = recordings,
                         summariesById = summariesById,

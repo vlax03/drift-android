@@ -27,27 +27,19 @@ import androidx.core.app.NotificationCompat
 import com.drift.recorder.MainActivity
 import com.drift.recorder.ai.ChargingTranscriptionWorker
 import com.drift.recorder.ai.LocalSpeechEngine
-import com.drift.recorder.ai.ModelDownloader
-import com.drift.recorder.ai.PendingUtterance
-import com.drift.recorder.ai.TranscriptChunk
-import com.drift.recorder.ai.TranscriptValidator
+import com.drift.recorder.ai.ModelManager
 import com.drift.recorder.data.DriftDao
 import com.drift.recorder.data.DriftDatabase
 import com.drift.recorder.data.DriftSettingsStore
 import com.drift.recorder.data.RecordingEntity
-import com.drift.recorder.data.SegmentEntity
-import com.drift.recorder.data.SyncStatus
 import com.drift.recorder.data.TranscriptionStatus
 import com.drift.recorder.security.CryptoAudioStore
-import com.drift.recorder.sync.CloudSyncWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -57,8 +49,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.OutputStream
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.UUID
@@ -77,8 +67,7 @@ data class CaptureState(
     val elapsedMs: Long = 0L,
     val speechSavedMs: Long = 0L,
     val inputLabel: String = "PHONE MIC",
-    val statusNote: String? = null,
-    val chunks: List<TranscriptChunk> = emptyList()
+    val statusNote: String? = null
 )
 
 class CaptureService : Service() {
@@ -88,7 +77,7 @@ class CaptureService : Service() {
 
     private lateinit var cryptoStore: CryptoAudioStore
     private lateinit var speechEngine: LocalSpeechEngine
-    private lateinit var modelDownloader: ModelDownloader
+    private lateinit var modelManager: ModelManager
     private lateinit var settingsStore: DriftSettingsStore
     private lateinit var inputRouter: AudioInputRouter
     private lateinit var audioManager: AudioManager
@@ -96,7 +85,6 @@ class CaptureService : Service() {
 
     private var mediaSession: MediaSession? = null
     private var recordJob: Job? = null
-    private var sttJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var focusRequest: AudioFocusRequest? = null
     private val pendingRouteReset = AtomicBoolean(false)
@@ -126,9 +114,9 @@ class CaptureService : Service() {
     override fun onCreate() {
         super.onCreate()
         cryptoStore = CryptoAudioStore.get(this)
-        modelDownloader = ModelDownloader(this)
+        modelManager = ModelManager.get(this)
         settingsStore = DriftSettingsStore.get(this)
-        speechEngine = LocalSpeechEngine(modelDownloader.modelsDir)
+        speechEngine = LocalSpeechEngine(modelManager.downloader.modelsDir)
         dao = DriftDatabase.get(this).dao()
         audioManager = getSystemService(AudioManager::class.java)
 
@@ -154,6 +142,7 @@ class CaptureService : Service() {
         initMediaSession()
     }
 
+    @Suppress("DEPRECATION")
     private fun initMediaSession() {
         val session = MediaSession(this, "DriftCaptureSession")
         session.setMetadata(
@@ -218,6 +207,12 @@ class CaptureService : Service() {
     }
 
     private fun handleHeadphoneToggle() {
+        // Never allow headphone button to start capture while a model download/removal is running
+        if (!_state.value.hasActiveSession && modelManager.isBusy) {
+            com.drift.recorder.data.DriftLog.w("Capture", "Blocked headphone capture start: model transfer active")
+            _state.update { it.copy(statusNote = "Model download in progress — recording locked") }
+            return
+        }
         val now = System.currentTimeMillis()
         val action = resolveHeadphoneButtonAction(
             hasActiveSession = _state.value.hasActiveSession,
@@ -283,12 +278,20 @@ class CaptureService : Service() {
             isPaused = false
         )
 
+        if (modelManager.isBusy) {
+            com.drift.recorder.data.DriftLog.w("Capture", "Blocked capture start: model transfer active (${modelManager.state.value.transferKind})")
+            _state.update { it.copy(statusNote = "Model download in progress — recording locked") }
+            cleanupAfterSessionEnd()
+            return
+        }
         if (!hasSufficientStorage()) {
+            com.drift.recorder.data.DriftLog.w("Capture", "Blocked capture start: low storage (<150 MB)")
             _state.update { it.copy(statusNote = "Low storage (<150 MB free)") }
             cleanupAfterSessionEnd()
             return
         }
-        if (!modelDownloader.areModelsReady()) {
+        if (!modelManager.downloader.areModelsReady()) {
+            com.drift.recorder.data.DriftLog.w("Capture", "Blocked capture start: standard models not ready")
             _state.update { it.copy(statusNote = "Download local English AI models first") }
             cleanupAfterSessionEnd()
             return
@@ -304,11 +307,7 @@ class CaptureService : Service() {
         pendingRouteReset.set(false)
         sessionStopRequested.set(false)
         finishInProgress.set(false)
-
-        val utteranceQueue = Channel<PendingUtterance>(
-            capacity = 64,
-            onBufferOverflow = BufferOverflow.DROP_OLDEST
-        )
+        isSessionActive = true
 
         _state.update {
             it.copy(
@@ -319,8 +318,7 @@ class CaptureService : Service() {
                 isChargeOnlyMode = chargeOnly,
                 elapsedMs = 0L,
                 speechSavedMs = 0L,
-                statusNote = null,
-                chunks = emptyList()
+                statusNote = null
             )
         }
 
@@ -349,28 +347,29 @@ class CaptureService : Service() {
                     )
                 )
 
-                // Always keep active capture ultra-lightweight (640 KB Silero VAD only), then run
-                // full Pyannote + ERes2Net + VoxLock + Parakeet transcription right after capture ends.
-                speechEngine.initializeVadOnly()
-                speechEngine.resetSessionState(currentSettings.expectedSpeakers)
+                // Only load Silero VAD (~640 KB) when silence trimming is actually enabled
+                val trimSilence = currentSettings.trimSilenceDuringCapture
+                com.drift.recorder.data.DriftLog.i(
+                    "Capture",
+                    "Session start rec=${com.drift.recorder.data.DriftLog.shortId(sessionId)} input=${_state.value.inputLabel} trimSilence=$trimSilence"
+                )
+                if (trimSilence) {
+                    speechEngine.initializeVadOnly()
+                    speechEngine.resetSessionState()
+                }
                 _state.update { it.copy(statusNote = null) }
 
                 val (_, encryptedStream) = cryptoStore.openEncryptedOutput(sessionId)
                 try {
                     speechSavedMs = runCaptureLoop(
-                        sessionId = sessionId,
                         startTime = startTime,
-                        chargeOnly = true,
-                        trimSilence = currentSettings.trimSilenceDuringCapture,
+                        trimSilence = trimSilence,
                         encryptedOut = encryptedStream,
-                        timelineEntries = timelineEntries,
-                        utteranceQueue = utteranceQueue
+                        timelineEntries = timelineEntries
                     )
                 } finally {
                     withContext(NonCancellable) {
                         val totalElapsed = _state.value.elapsedMs
-                        utteranceQueue.close()
-                        runCatching { sttJob?.join() }
                         runCatching {
                             encryptedStream.flush()
                             encryptedStream.close()
@@ -387,9 +386,14 @@ class CaptureService : Service() {
                         )
 
                         val latestSettings = settingsStore.current
-                        if (latestSettings.autoTranscribeAfterCapture) {
+                        val scheduled = latestSettings.autoTranscribeAfterCapture && !modelManager.isBusy
+                        if (scheduled) {
                             ChargingTranscriptionWorker.scheduleQueue(applicationContext, latestSettings)
                         }
+                        com.drift.recorder.data.DriftLog.i(
+                            "Capture",
+                            "Session finalized rec=${com.drift.recorder.data.DriftLog.shortId(sessionId)} elapsedMs=$totalElapsed speechMs=$speechSavedMs autoTranscribeScheduled=$scheduled"
+                        )
                         _state.update { it.copy(statusNote = null) }
                     }
                 }
@@ -405,7 +409,7 @@ class CaptureService : Service() {
                     }
                 }
             } catch (e: Exception) {
-                utteranceQueue.close()
+                com.drift.recorder.data.DriftLog.e("Capture", "Session error rec=${com.drift.recorder.data.DriftLog.shortId(sessionId)}", e)
                 withContext(NonCancellable) {
                     resetActiveUiState()
                     _state.update { it.copy(statusNote = "Capture error: ${e.message ?: "unknown"}") }
@@ -416,6 +420,7 @@ class CaptureService : Service() {
     }
 
     private fun resetActiveUiState() {
+        isSessionActive = false
         _state.update {
             it.copy(
                 hasActiveSession = false,
@@ -425,47 +430,6 @@ class CaptureService : Service() {
                 rmsAmplitude = 0f,
                 isSpeechActive = false
             )
-        }
-    }
-
-    private suspend fun validateAndCleanLiveSession(
-        sessionId: String,
-        speechSavedMs: Long,
-        totalElapsedMs: Long
-    ) {
-        val settings = settingsStore.current
-        val persisted = dao.getSegmentsOnce(sessionId)
-        val effectiveSpeech = if (speechSavedMs > 0L) speechSavedMs else totalElapsedMs
-        val validation = TranscriptValidator.validate(persisted, effectiveSpeech)
-
-        if (validation.isValid) {
-            val freed = if (settings.autoDeleteAudioAfterValidation) {
-                cryptoStore.deleteRecording(sessionId)
-            } else {
-                0L
-            }
-            dao.updateTranscriptionResult(
-                id = sessionId,
-                status = TranscriptionStatus.VERIFIED,
-                summary = validation.summary,
-                audioDeleted = freed > 0L,
-                audioBytesFreed = freed,
-                syncStatus = SyncStatus.PENDING_SYNC
-            )
-            if (settings.cloudSyncEnabled) {
-                CloudSyncWorker.schedule(applicationContext, settings)
-            }
-            _state.update { it.copy(statusNote = null) }
-        } else {
-            dao.updateTranscriptionResult(
-                id = sessionId,
-                status = TranscriptionStatus.NEEDS_REVIEW,
-                summary = validation.summary,
-                audioDeleted = false,
-                audioBytesFreed = 0L,
-                syncStatus = SyncStatus.NOT_SYNCED
-            )
-            _state.update { it.copy(statusNote = null) }
         }
     }
 
@@ -521,6 +485,7 @@ class CaptureService : Service() {
     }
 
     private fun cleanupAfterSessionEnd() {
+        isSessionActive = false
         updateMediaSessionPlaybackState(recording = false, active = false)
         releaseFocusAndWakeLock()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -561,13 +526,10 @@ class CaptureService : Service() {
     }
 
     private suspend fun runCaptureLoop(
-        sessionId: String,
         startTime: Long,
-        chargeOnly: Boolean,
         trimSilence: Boolean,
         encryptedOut: OutputStream,
-        timelineEntries: MutableList<Pair<Long, Long>>,
-        utteranceQueue: Channel<PendingUtterance>
+        timelineEntries: MutableList<Pair<Long, Long>>
     ): Long {
         val chunkSamples = 512 // Exact 32ms window expected by Silero VAD
         val shortBuffer = ShortArray(chunkSamples)
@@ -626,27 +588,21 @@ class CaptureService : Service() {
                 val read = activeRecorder.read(shortBuffer, 0, chunkSamples)
                 if (read <= 0) continue
 
-                ByteBuffer.wrap(byteBuffer)
-                    .order(ByteOrder.LITTLE_ENDIAN)
-                    .asShortBuffer()
-                    .put(shortBuffer, 0, read)
-
+                // Zero-allocation little-endian PCM packing + normalized float & RMS calculation
                 var sumSq = 0.0
                 for (i in 0 until read) {
+                    val sampleInt = shortBuffer[i].toInt()
+                    byteBuffer[i shl 1] = (sampleInt and 0xFF).toByte()
+                    byteBuffer[(i shl 1) + 1] = ((sampleInt ushr 8) and 0xFF).toByte()
                     val normalized = shortBuffer[i] / 32768f
                     floatBuffer[i] = normalized
                     sumSq += normalized * normalized
                 }
                 val rms = sqrt(sumSq / read).toFloat().coerceIn(0f, 1f)
                 val wallNow = System.currentTimeMillis()
-                val audioOffsetMs = trimmer.savedDurationMs
                 val isSpeech = if (trimSilence) {
                     val vadSamples = if (read == chunkSamples) floatBuffer else floatBuffer.copyOf(read)
-                    val (speech, utterances) = speechEngine.acceptAudioForVad(vadSamples, audioOffsetMs, wallNow)
-                    if (!chargeOnly) {
-                        utterances.forEach { utteranceQueue.trySend(it) }
-                    }
-                    speech
+                    speechEngine.detectSpeechFrame(vadSamples)
                 } else {
                     true
                 }
@@ -764,6 +720,7 @@ class CaptureService : Service() {
     }
 
     override fun onDestroy() {
+        isSessionActive = false
         sessionStopRequested.set(true)
         recordJob?.cancel()
         mediaSession?.release()
@@ -781,6 +738,10 @@ class CaptureService : Service() {
         const val ACTION_TOGGLE_PAUSE = "com.drift.recorder.ACTION_TOGGLE_PAUSE"
         const val ACTION_FINISH_SESSION = "com.drift.recorder.ACTION_FINISH_SESSION"
         const val HEADPHONE_DEBOUNCE_MS = 450L
+
+        @Volatile
+        var isSessionActive: Boolean = false
+            private set
 
         /**
          * Resolves any single-button Bluetooth/wired headphone media event (PLAY, PAUSE,

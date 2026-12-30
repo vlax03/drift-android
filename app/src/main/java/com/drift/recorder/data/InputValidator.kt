@@ -103,10 +103,13 @@ object InputValidator {
         return if (isValidHttpsWebhookUrl(trimmed)) null else "Enter a valid https:// URL"
     }
 
+    private val SAFE_FILENAME_INVALID = Regex("[^A-Za-z0-9._-]")
+    private val MULTI_UNDERSCORE = Regex("_+")
+
     fun safeExportFilename(title: String): String {
         val cleaned = title
-            .replace(Regex("[^A-Za-z0-9._-]"), "_")
-            .replace(Regex("_+"), "_")
+            .replace(SAFE_FILENAME_INVALID, "_")
+            .replace(MULTI_UNDERSCORE, "_")
             .trim('_', '.')
             .take(64)
             .trim('_', '.')
