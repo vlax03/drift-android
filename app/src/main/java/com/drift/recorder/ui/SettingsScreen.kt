@@ -69,7 +69,14 @@ fun SettingsScreen(
     driveStatusMessage: String?,
     driveNeedsOAuthSetupHint: Boolean,
     autoExportStatus: String?,
+    summaryModelReady: Boolean,
+    lowRamForSummaryModel: Boolean,
+    isModelTransferBusy: Boolean,
+    isAiStageRunning: Boolean,
+    modelErrorMessage: String?,
     onUpdateSettings: ((DriftSettings) -> DriftSettings) -> Unit,
+    onDownloadSummaryModel: () -> Unit,
+    onRemoveSummaryModel: () -> Unit,
     onTranscribeNow: () -> Unit,
     onSyncNow: () -> Unit,
     onConnectGoogleDrive: () -> Unit,
@@ -568,10 +575,119 @@ fun SettingsScreen(
             openHelpKey = openHelpKey,
             onToggleHelp = ::toggleHelp,
             title = "Create automatic summaries",
-            helpText = "Pulls out a short summary, key decisions, and to-do items with due dates right after each recording is turned into text.",
+            helpText = "Pulls out a coherent summary, key points, decisions, and to-do items with due dates after transcription finishes — then runs one sync to Google Drive so memory stays safe.",
             checked = settings.autoSummarizeAfterTranscript,
             onCheckedChange = { v -> onUpdateSettings { it.copy(autoSummarizeAfterTranscript = v) } }
         )
+
+        Surface(
+            color = DriftColors.IceWash.copy(alpha = 0.45f),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "ON-DEVICE AI SUMMARY MODEL",
+                        color = DriftColors.BlueInk,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.9.sp
+                    )
+                    Text(
+                        text = if (summaryModelReady) "READY · ~977 MB" else "OPTIONAL · ~977 MB",
+                        color = if (summaryModelReady) DriftColors.BlueInk else DriftColors.InkBlack.copy(alpha = 0.55f),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Text(
+                    text = "Uses Qwen3 1.7B locally (100% offline, $0) to write coherent summaries and detect action items. Loads only after transcription completes and frees RAM before syncing.",
+                    color = DriftColors.InkBlack.copy(alpha = 0.78f),
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+                if (lowRamForSummaryModel) {
+                    Text(
+                        text = "Phone RAM is tight — Drift will automatically fall back to quick drafts if available memory is low.",
+                        color = DriftColors.BlueInk,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp
+                    )
+                }
+                modelErrorMessage?.takeIf { it.isNotBlank() }?.let { err ->
+                    Text(
+                        text = err,
+                        color = DriftColors.BlueInk,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp
+                    )
+                }
+                if (summaryModelReady) {
+                    HelpToggleRow(
+                        helpKey = "use_local_llm_summary",
+                        openHelpKey = openHelpKey,
+                        onToggleHelp = ::toggleHelp,
+                        title = "Use AI model for summaries",
+                        helpText = "Turn ON for coherent AI summaries and action items. Turn OFF to use instant lightweight drafts.",
+                        checked = settings.useLocalLlmSummary,
+                        onCheckedChange = { v -> onUpdateSettings { it.copy(useLocalLlmSummary = v) } }
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        Text(
+                            text = "REMOVE AI MODEL",
+                            color = if (!isModelTransferBusy && !isAiStageRunning) {
+                                DriftColors.BlueInk
+                            } else {
+                                DriftColors.InkBlack.copy(alpha = 0.35f)
+                            },
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.7.sp,
+                            modifier = Modifier
+                                .clickable(enabled = !isModelTransferBusy && !isAiStageRunning) {
+                                    onRemoveSummaryModel()
+                                }
+                                .padding(vertical = 4.dp, horizontal = 4.dp)
+                        )
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onDownloadSummaryModel,
+                        enabled = !isModelTransferBusy && !isAiStageRunning,
+                        border = BorderStroke(1.dp, DriftColors.InkBlack),
+                        shape = RoundedCornerShape(20.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(36.dp)
+                    ) {
+                        Text(
+                            text = if (isAiStageRunning) {
+                                "WAIT FOR ACTIVE PROCESSING TO FINISH"
+                            } else {
+                                "DOWNLOAD AI SUMMARY MODEL (~977 MB)"
+                            },
+                            color = DriftColors.InkBlack,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.7.sp
+                        )
+                    }
+                }
+            }
+        }
 
         HelpToggleRow(
             helpKey = "auto_delete",

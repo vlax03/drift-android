@@ -1,6 +1,8 @@
 package com.drift.recorder.sync
 
 import android.content.Context
+import com.drift.recorder.ai.AiPipelineGate
+import com.drift.recorder.ai.ModelManager
 import com.drift.recorder.data.DriftSettings
 import com.drift.recorder.data.DriftSettingsStore
 
@@ -16,7 +18,8 @@ object SyncCoordinator {
         settings: DriftSettings = DriftSettingsStore.get(context).current
     ) {
         val appContext = context.applicationContext
-        if (settings.autoExportFolderUri.isNotBlank()) {
+        val deferImmediateIo = AiPipelineGate.shouldDeferBackgroundSync(ModelManager.get(appContext).isBusy)
+        if (!deferImmediateIo && settings.autoExportFolderUri.isNotBlank()) {
             runCatching {
                 GoogleDriveExporter.syncToAutoExportFolder(appContext, settings.autoExportFolderUri)
             }

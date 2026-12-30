@@ -9,9 +9,12 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.drift.recorder.ai.AiPipelineGate
 import com.drift.recorder.ai.LocalMeetingSummarizer
+import com.drift.recorder.ai.ModelManager
 import com.drift.recorder.data.ActionItemEntity
 import com.drift.recorder.data.DriftDatabase
+import com.drift.recorder.data.DriftLog
 import com.drift.recorder.data.DriftSettings
 import com.drift.recorder.data.DriftSettingsStore
 import com.drift.recorder.data.InputValidator
@@ -51,6 +54,10 @@ class CloudSyncWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result = syncMutex.withLock {
+        if (AiPipelineGate.shouldDeferBackgroundSync(ModelManager.get(applicationContext).isBusy)) {
+            DriftLog.i("CloudSync", "Deferring Cloud sync until active transcription/summarization completes")
+            return@withLock Result.retry()
+        }
         val settings = DriftSettingsStore.get(applicationContext).current
         if (!settings.cloudSyncEnabled || !isValidWebhookUrl(settings.cloudSyncWebhookUrl)) {
             return@withLock Result.success()

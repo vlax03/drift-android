@@ -55,9 +55,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.drift.recorder.ai.AiPipelineGate
 import com.drift.recorder.ai.ChargingTranscriptionWorker
+import com.drift.recorder.ai.LocalLlmSummarizer
 import com.drift.recorder.ai.LocalMeetingSummarizer
 import com.drift.recorder.ai.ModelManager
+import com.drift.recorder.ai.SummarizationProgressTracker
 import com.drift.recorder.ai.TranscriptionProgressTracker
 import com.drift.recorder.audio.AudioCuePlayer
 import com.drift.recorder.audio.CaptureService
@@ -537,6 +540,7 @@ class MainActivity : ComponentActivity() {
         val settings by settingsStore.settings.collectAsState()
         val modelState by modelManager.state.collectAsState()
         val transcriptionProgress by TranscriptionProgressTracker.state.collectAsState()
+        val summarizationProgress by SummarizationProgressTracker.state.collectAsState()
         val laptopBridgeState by laptopBridge.state.collectAsState()
         val autoExportStatus by autoExportStatusFlow.collectAsState()
         val driveSyncBusy by driveSyncBusyFlow.collectAsState()
@@ -603,17 +607,40 @@ class MainActivity : ComponentActivity() {
         }
 
         fun summarizeRecordingLocally(rec: RecordingEntity) {
+            if (modelManager.isBusy || AiPipelineGate.isAnyAiStageActive) return
             lifecycleScope.launch(Dispatchers.IO) {
-                val segs = db.dao().getSegmentsOnce(rec.id)
-                if (segs.isEmpty()) return@launch
-                val res = LocalMeetingSummarizer.summarize(rec, segs)
-                db.dao().upsertSummary(res.summary)
-                db.dao().deleteActionItemsForRecording(rec.id)
-                if (res.actionItems.isNotEmpty()) {
-                    db.dao().insertActionItems(res.actionItems)
+                var summarized = false
+                AiPipelineGate.tryWithExclusiveAiStage {
+                    val segs = db.dao().getSegmentsOnce(rec.id)
+                    if (segs.isEmpty()) return@tryWithExclusiveAiStage
+                    SummarizationProgressTracker.onStart(rec.id, "Preparing summary...")
+                    try {
+                        val res = LocalLlmSummarizer.summarizeBestAvailable(
+                            context = this@MainActivity,
+                            recording = rec,
+                            segments = segs,
+                            settings = settingsStore.current,
+                            onProgress = { stage, frac ->
+                                SummarizationProgressTracker.onProgress(rec.id, stage, frac)
+                            },
+                            isCancelled = { modelManager.isBusy }
+                        )
+                        db.dao().upsertSummary(res.summary)
+                        db.dao().deleteActionItemsForRecording(rec.id)
+                        if (res.actionItems.isNotEmpty()) {
+                            db.dao().insertActionItems(res.actionItems)
+                        }
+                        summarized = true
+                    } finally {
+                        SummarizationProgressTracker.onFinish(rec.id)
+                        System.gc()
+                    }
                 }
-                db.dao().updateSyncStatus(rec.id, SyncStatus.PENDING_SYNC, null)
-                SyncCoordinator.triggerAllEnabledSyncs(this@MainActivity, settingsStore.current)
+                // Trigger ONE sync only after the AI stage finishes and LLM RAM is released
+                if (summarized) {
+                    db.dao().updateSyncStatus(rec.id, SyncStatus.PENDING_SYNC, null)
+                    SyncCoordinator.triggerAllEnabledSyncs(this@MainActivity, settingsStore.current)
+                }
             }
         }
 
@@ -765,7 +792,7 @@ class MainActivity : ComponentActivity() {
                             modelState = modelState,
                             useHeavyAsrModel = settings.useHeavyAsrModel,
                             lowRamForHeavy = remember { !modelManager.downloader.hasRecommendedRamForHeavyModel(this@MainActivity) },
-                            isTranscriptionRunning = transcriptionProgress.isRunning,
+                            isTranscriptionRunning = transcriptionProgress.isRunning || summarizationProgress.isRunning,
                             onPrepareStandardModels = { modelManager.prepareStandardModels() },
                             onSelectHeavyModel = { heavy ->
                                 if (!modelState.isBusy) {
@@ -803,6 +830,9 @@ class MainActivity : ComponentActivity() {
                             expandedActionItems = expandedActionItems,
                             playback = playback,
                             transcriptionProgress = transcriptionProgress,
+                            summarizationProgress = summarizationProgress,
+                            summaryModelReady = modelState.summaryReady,
+                            isModelTransferBusy = modelState.isBusy,
                             searchQuery = searchQuery,
                             onSearchChange = { searchQuery = it },
                             onToggleExpandRecording = { rec ->
@@ -879,6 +909,10 @@ class MainActivity : ComponentActivity() {
                             onSummarizeRecording = { rec ->
                                 summarizeRecordingLocally(rec)
                             },
+                            onDownloadSummaryModel = {
+                                player.stop()
+                                modelManager.startSummaryModelDownload()
+                            },
                             onToggleActionItem = { recId, itemId, completed ->
                                 lifecycleScope.launch(Dispatchers.IO) {
                                     db.dao().setActionItemCompleted(itemId, completed)
@@ -891,15 +925,29 @@ class MainActivity : ComponentActivity() {
                                     lifecycleScope.launch(Dispatchers.IO) {
                                         db.dao().renameSpeaker(recId, oldLabel, cleanSpeaker)
                                         db.dao().renameActionItemOwner(recId, oldLabel, cleanSpeaker)
-                                        // Refresh local summary if one already exists so real names appear everywhere
-                                        val rec = db.dao().getRecordingById(recId)
+                                        // Update speaker names in-place so AI-generated summaries are preserved without reloading the LLM
                                         val existingSummary = db.dao().getSummaryOnce(recId)
-                                        if (rec != null && existingSummary != null) {
-                                            val segs = db.dao().getSegmentsOnce(recId)
-                                            if (segs.isNotEmpty()) {
-                                                val updatedSum = LocalMeetingSummarizer.summarize(rec, segs)
-                                                db.dao().upsertSummary(updatedSum.summary)
-                                            }
+                                        if (existingSummary != null) {
+                                            val pattern = Regex("\\b${Regex.escape(oldLabel)}\\b")
+                                            val updatedParticipants = existingSummary.participantsCsv
+                                                .split(",")
+                                                .map { it.trim() }
+                                                .filter { it.isNotEmpty() }
+                                                .map { if (it == oldLabel) cleanSpeaker else it }
+                                                .distinct()
+                                                .joinToString(", ")
+                                            val updatedKeyPoints = LocalMeetingSummarizer.parseStringList(existingSummary.keyPointsJson)
+                                                .map { it.replace(pattern, cleanSpeaker) }
+                                            val updatedDecisions = LocalMeetingSummarizer.parseStringList(existingSummary.decisionsJson)
+                                                .map { it.replace(pattern, cleanSpeaker) }
+                                            db.dao().upsertSummary(
+                                                existingSummary.copy(
+                                                    overview = existingSummary.overview.replace(pattern, cleanSpeaker),
+                                                    keyPointsJson = LocalMeetingSummarizer.encodeStringList(updatedKeyPoints),
+                                                    decisionsJson = LocalMeetingSummarizer.encodeStringList(updatedDecisions),
+                                                    participantsCsv = updatedParticipants
+                                                )
+                                            )
                                         }
                                         markPendingSyncIfEnabled(recId)
                                     }
@@ -979,7 +1027,19 @@ class MainActivity : ComponentActivity() {
                             driveStatusMessage = driveStatusMessage,
                             driveNeedsOAuthSetupHint = driveNeedsOAuthSetupHint,
                             autoExportStatus = autoExportStatus,
+                            summaryModelReady = modelState.summaryReady,
+                            lowRamForSummaryModel = remember { !modelManager.downloader.hasRecommendedRamForSummaryModel(this@MainActivity) },
+                            isModelTransferBusy = modelState.isBusy,
+                            isAiStageRunning = transcriptionProgress.isRunning || summarizationProgress.isRunning,
+                            modelErrorMessage = modelState.errorMessage,
                             onUpdateSettings = ::applySettingsUpdate,
+                            onDownloadSummaryModel = {
+                                player.stop()
+                                modelManager.startSummaryModelDownload()
+                            },
+                            onRemoveSummaryModel = {
+                                modelManager.removeSummaryModel()
+                            },
                             onTranscribeNow = {
                                 requestTranscription(null, "$pendingChargeCount pending recordings")
                             },

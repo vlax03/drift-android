@@ -62,8 +62,14 @@ fun ModelTransferLockOverlay(
         ModelTransferKind.DOWNLOADING_HEAVY -> "DOWNLOADING HEAVY MODEL"
         ModelTransferKind.PREPARING_STANDARD -> "PREPARING STANDARD MODEL"
         ModelTransferKind.REMOVING_HEAVY -> "REMOVING HEAVY MODEL"
+        ModelTransferKind.DOWNLOADING_SUMMARY -> "DOWNLOADING AI SUMMARY MODEL"
+        ModelTransferKind.REMOVING_SUMMARY -> "REMOVING AI SUMMARY MODEL"
         ModelTransferKind.NONE -> "UPDATING MODELS"
     }
+    val isRemoving = modelState.transferKind == ModelTransferKind.REMOVING_HEAVY ||
+        modelState.transferKind == ModelTransferKind.REMOVING_SUMMARY
+    val isCancellableDownload = modelState.transferKind == ModelTransferKind.DOWNLOADING_HEAVY ||
+        modelState.transferKind == ModelTransferKind.DOWNLOADING_SUMMARY
 
     val pct = (modelState.progress * 100f).toInt().coerceIn(0, 100)
     val sizeText = ModelManager.formatTransferSize(modelState.bytesTransferred, modelState.totalBytes)
@@ -109,7 +115,7 @@ fun ModelTransferLockOverlay(
                     lineHeight = 19.sp
                 )
 
-                if (modelState.transferKind == ModelTransferKind.REMOVING_HEAVY) {
+                if (isRemoving) {
                     LinearProgressIndicator(
                         color = DriftColors.BlueInk,
                         trackColor = DriftColors.IceWash,
@@ -141,7 +147,7 @@ fun ModelTransferLockOverlay(
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp
                     )
-                    if (modelState.transferKind != ModelTransferKind.REMOVING_HEAVY) {
+                    if (!isRemoving) {
                         Text(
                             text = "$pct%",
                             color = DriftColors.InkBlack,
@@ -161,7 +167,7 @@ fun ModelTransferLockOverlay(
                     )
                 }
 
-                if (modelState.transferKind == ModelTransferKind.DOWNLOADING_HEAVY) {
+                if (isCancellableDownload) {
                     Spacer(Modifier.height(2.dp))
                     OutlinedButton(
                         onClick = onCancelDownload,

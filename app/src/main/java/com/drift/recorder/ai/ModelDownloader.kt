@@ -40,8 +40,15 @@ class ModelDownloader(context: Context) {
      */
     val heavyAsrAssets: List<ModelAsset> = HEAVY_ASR_ASSETS
 
+    /**
+     * Optional On-Device AI Summary LLM (~977 MB disk, ~1.1 GB peak RAM): Qwen3 1.7B INT4
+     * LiteRT-LM bundle for coherent abstractive meeting summaries, decisions, and action items.
+     */
+    val summaryLlmAssets: List<ModelAsset> = SUMMARY_LLM_ASSETS
+
     private val standardManifestFile = File(modelsDir, STANDARD_MANIFEST_NAME)
     private val heavyManifestFile = File(modelsDir, HEAVY_MANIFEST_NAME)
+    private val summaryManifestFile = File(modelsDir, SUMMARY_MANIFEST_NAME)
 
     fun areModelsReady(): Boolean = verifyAssetSuite(requiredAssets, standardManifestFile)
 
@@ -53,6 +60,16 @@ class ModelDownloader(context: Context) {
         return verifyAssetSuite(heavyAsrAssets, heavyManifestFile)
     }
 
+    fun summaryLlmFile(): File = File(modelsDir, SUMMARY_LLM_RELATIVE_PATH)
+
+    fun isSummaryModelReady(): Boolean {
+        val llmDir = File(modelsDir, "llm")
+        val hasInFlightTmp = llmDir.exists() &&
+            llmDir.listFiles()?.any { it.isFile && it.name.endsWith(".tmp") } == true
+        if (hasInFlightTmp) return false
+        return verifyAssetSuite(summaryLlmAssets, summaryManifestFile)
+    }
+
     fun deleteHeavyModel(): Long {
         val dir = File(modelsDir, "parakeet_fp16")
         var bytes = 0L
@@ -61,6 +78,17 @@ class ModelDownloader(context: Context) {
             runCatching { dir.deleteRecursively() }
         }
         runCatching { if (heavyManifestFile.exists()) heavyManifestFile.delete() }
+        return bytes
+    }
+
+    fun deleteSummaryModel(): Long {
+        val dir = File(modelsDir, "llm")
+        var bytes = 0L
+        if (dir.exists()) {
+            bytes = dir.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
+            runCatching { dir.deleteRecursively() }
+        }
+        runCatching { if (summaryManifestFile.exists()) summaryManifestFile.delete() }
         return bytes
     }
 
@@ -76,6 +104,13 @@ class ModelDownloader(context: Context) {
         info.totalMem >= MIN_RECOMMENDED_HEAVY_RAM_BYTES
     }.getOrDefault(true)
 
+    fun hasRecommendedRamForSummaryModel(context: Context): Boolean = runCatching {
+        val am = context.getSystemService(ActivityManager::class.java) ?: return@runCatching true
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        info.totalMem >= MIN_RECOMMENDED_SUMMARY_RAM_BYTES
+    }.getOrDefault(true)
+
     /**
      * Checks live available device memory immediately before loading FP16 ONNX weights so
      * transcription can fall back to Standard INT8 cleanly instead of hitting the Linux LMK
@@ -88,6 +123,20 @@ class ModelDownloader(context: Context) {
         !info.lowMemory &&
             info.totalMem >= MIN_RECOMMENDED_HEAVY_RAM_BYTES &&
             info.availMem >= MIN_AVAILABLE_HEAVY_RAM_BYTES
+    }.getOrDefault(false)
+
+    /**
+     * Checks live available device RAM right before loading the LiteRT-LM summary model
+     * (after ASR weights have already been freed) so low-RAM devices fall back gracefully
+     * instead of triggering an OOM / LMK kill.
+     */
+    fun hasAvailableRamForSummaryModel(context: Context): Boolean = runCatching {
+        val am = context.getSystemService(ActivityManager::class.java) ?: return@runCatching true
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        !info.lowMemory &&
+            info.totalMem >= MIN_RECOMMENDED_SUMMARY_RAM_BYTES &&
+            info.availMem >= MIN_AVAILABLE_SUMMARY_RAM_BYTES
     }.getOrDefault(false)
 
     fun hasBundledStandardModels(): Boolean = runCatching {
@@ -263,6 +312,20 @@ class ModelDownloader(context: Context) {
         writeManifest(heavyAsrAssets, heavyManifestFile)
     }
 
+    suspend fun downloadSummaryModelDetailed(
+        onProgress: (ModelTransferProgress) -> Unit
+    ) {
+        if (!isSummaryModelReady()) {
+            cleanupTempFilesForAssets(summaryLlmAssets)
+            val freeMb = availableStorageMb()
+            check(freeMb >= MIN_REQUIRED_SUMMARY_STORAGE_MB) {
+                "Need at least $MIN_REQUIRED_SUMMARY_STORAGE_MB MB free storage (only $freeMb MB available)"
+            }
+        }
+        downloadAssetList(summaryLlmAssets, summaryManifestFile, onProgress)
+        writeManifest(summaryLlmAssets, summaryManifestFile)
+    }
+
     fun cleanupTempFilesForAssets(assets: List<ModelAsset>) {
         assets.forEach { asset ->
             val target = File(modelsDir, asset.relativePath)
@@ -321,11 +384,18 @@ class ModelDownloader(context: Context) {
     companion object {
         const val MIN_REQUIRED_STD_STORAGE_MB = 950L
         const val MIN_REQUIRED_HEAVY_STORAGE_MB = 1500L
+        const val MIN_REQUIRED_SUMMARY_STORAGE_MB = 1200L
         // FP16 Parakeet 0.6B needs ~1.6 GB native RAM; 6 GB+ total & >=1.8 GB available avoids LMK SIGKILL
         const val MIN_RECOMMENDED_HEAVY_RAM_BYTES = 5_500_000_000L
         const val MIN_AVAILABLE_HEAVY_RAM_BYTES = 1_800_000_000L
+        // Qwen3 1.7B INT4 via LiteRT-LM uses ~0.9-1.1 GB peak RSS on GPU/CPU; keep >=1.4 GB live headroom
+        const val MIN_RECOMMENDED_SUMMARY_RAM_BYTES = 5_500_000_000L
+        const val MIN_AVAILABLE_SUMMARY_RAM_BYTES = 1_400_000_000L
+        const val SUMMARY_LLM_RELATIVE_PATH = "llm/qwen3_1.7b_q4.litertlm"
+        const val SUMMARY_LLM_DISPLAY_NAME = "Qwen3 1.7B"
         private const val STANDARD_MANIFEST_NAME = "standard.verified"
         private const val HEAVY_MANIFEST_NAME = "heavy.verified"
+        private const val SUMMARY_MANIFEST_NAME = "summary_llm.verified"
 
         val STANDARD_ASSETS: List<ModelAsset> = listOf(
             ModelAsset(
@@ -390,6 +460,18 @@ class ModelDownloader(context: Context) {
                 relativePath = "parakeet_fp16/joiner.fp16.onnx",
                 url = "https://github.com/vlax03/drift-android/releases/download/models-v3-heavy/joiner.fp16.onnx",
                 expectedSha256 = "5d9d840eff9a3f3724ebce6d84c52038ee4664a08955c5a69d277f2d9733f9b1"
+            )
+        )
+
+        /**
+         * Apache-2.0 ungated Qwen3 1.7B dynamic INT4 LiteRT-LM bundle pinned to commit 87603f0
+         * (4096-token context, updated LlmMetadata for litertlm-android 0.18+, GPU & CPU ready).
+         */
+        val SUMMARY_LLM_ASSETS: List<ModelAsset> = listOf(
+            ModelAsset(
+                relativePath = SUMMARY_LLM_RELATIVE_PATH,
+                url = "https://huggingface.co/litert-community/Qwen3-1.7B/resolve/87603f0ff3fe74b9b77ed0477edb773b4b596f32/Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm",
+                expectedSha256 = "2a72330b504a6596d53a2c00923c57173b10f1b83e6a541213ffec08d1fc5de8"
             )
         )
 

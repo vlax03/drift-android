@@ -22,12 +22,15 @@ enum class ModelTransferKind {
     NONE,
     PREPARING_STANDARD,
     DOWNLOADING_HEAVY,
-    REMOVING_HEAVY
+    REMOVING_HEAVY,
+    DOWNLOADING_SUMMARY,
+    REMOVING_SUMMARY
 }
 
 data class ModelManagerState(
     val standardReady: Boolean = false,
     val heavyReady: Boolean = false,
+    val summaryReady: Boolean = false,
     val transferKind: ModelTransferKind = ModelTransferKind.NONE,
     val progress: Float = 0f,
     val bytesTransferred: Long = 0L,
@@ -49,13 +52,19 @@ data class ModelManagerState(
 
     val isRemovingHeavy: Boolean
         get() = transferKind == ModelTransferKind.REMOVING_HEAVY
+
+    val isDownloadingSummary: Boolean
+        get() = transferKind == ModelTransferKind.DOWNLOADING_SUMMARY
+
+    val isRemovingSummary: Boolean
+        get() = transferKind == ModelTransferKind.REMOVING_SUMMARY
 }
 
 /**
- * Process-wide singleton managing Standard and Heavy ONNX model transfers with strict mutual
- * exclusion against recording and transcription.
+ * Process-wide singleton managing Standard, Heavy ASR, and On-Device AI Summary LLM model
+ * transfers with strict mutual exclusion against recording, transcription, and summarization.
  *
- * - Runs in an application-scoped coroutine so a 1.2 GB download survives screen rotation or
+ * - Runs in an application-scoped coroutine so ~1 GB downloads survive screen rotation or
  *   Activity recreation without corrupting files.
  * - Serializes all disk mutations via [transferMutex] and cleans up `.tmp` files on error/cancel.
  * - Exposes [state] so the entire app UI, [CaptureService], and [ChargingTranscriptionWorker]
@@ -74,7 +83,8 @@ class ModelManager private constructor(context: Context) {
     private val _state = MutableStateFlow(
         ModelManagerState(
             standardReady = downloader.areModelsReady(),
-            heavyReady = downloader.isHeavyModelReady()
+            heavyReady = downloader.isHeavyModelReady(),
+            summaryReady = downloader.isSummaryModelReady()
         )
     )
     val state: StateFlow<ModelManagerState> = _state.asStateFlow()
@@ -87,7 +97,8 @@ class ModelManager private constructor(context: Context) {
         _state.update {
             it.copy(
                 standardReady = downloader.areModelsReady(),
-                heavyReady = downloader.isHeavyModelReady()
+                heavyReady = downloader.isHeavyModelReady(),
+                summaryReady = downloader.isSummaryModelReady()
             )
         }
     }
@@ -216,9 +227,9 @@ class ModelManager private constructor(context: Context) {
             onBlocked?.invoke(msg)
             return
         }
-        if (TranscriptionProgressTracker.isRunning) {
-            DriftLog.w(LOG_CAT, "Blocked heavy model download: active transcription running")
-            val msg = "Wait for active transcription to finish (or cancel it) before downloading the Heavy model."
+        if (AiPipelineGate.isAnyAiStageActive) {
+            DriftLog.w(LOG_CAT, "Blocked heavy model download: active AI stage running")
+            val msg = "Wait for active transcription or summarization to finish before downloading the Heavy model."
             _state.update { it.copy(errorMessage = msg) }
             onBlocked?.invoke(msg)
             return
@@ -282,6 +293,7 @@ class ModelManager private constructor(context: Context) {
                         it.copy(
                             standardReady = downloader.areModelsReady(),
                             heavyReady = ready,
+                            summaryReady = downloader.isSummaryModelReady(),
                             transferKind = ModelTransferKind.NONE,
                             progress = 1f,
                             statusText = null,
@@ -330,10 +342,10 @@ class ModelManager private constructor(context: Context) {
      */
     fun removeHeavyModel(onRemoved: () -> Unit = {}) {
         if (isBusy) return
-        if (TranscriptionProgressTracker.isRunning) {
-            DriftLog.w(LOG_CAT, "Blocked heavy model removal: active transcription running")
+        if (AiPipelineGate.isAnyAiStageActive) {
+            DriftLog.w(LOG_CAT, "Blocked heavy model removal: active AI stage running")
             _state.update {
-                it.copy(errorMessage = "Wait for active transcription to finish before removing the Heavy model.")
+                it.copy(errorMessage = "Wait for active transcription or summarization to finish before removing the Heavy model.")
             }
             return
         }
@@ -355,6 +367,171 @@ class ModelManager private constructor(context: Context) {
                     _state.update {
                         it.copy(
                             heavyReady = downloader.isHeavyModelReady(),
+                            transferKind = ModelTransferKind.NONE,
+                            progress = 0f,
+                            bytesTransferred = 0L,
+                            totalBytes = 0L,
+                            statusText = null
+                        )
+                    }
+                    activeJob = null
+                }
+            }
+        }
+    }
+
+    /**
+     * Downloads the optional On-Device AI Summary LLM (Qwen3 1.7B INT4, ~977 MB) while locking
+     * down recording, playback, transcription, and summarization to protect file integrity.
+     */
+    fun startSummaryModelDownload(onBlocked: ((String) -> Unit)? = null) {
+        if (isBusy) return
+        if (CaptureService.isSessionActive) {
+            DriftLog.w(LOG_CAT, "Blocked summary model download: active capture session")
+            val msg = "Stop and save your active recording before downloading the AI Summary model."
+            _state.update { it.copy(errorMessage = msg) }
+            onBlocked?.invoke(msg)
+            return
+        }
+        if (AiPipelineGate.isAnyAiStageActive) {
+            DriftLog.w(LOG_CAT, "Blocked summary model download: active AI stage running")
+            val msg = "Wait for active transcription or summarization to finish before downloading the AI Summary model."
+            _state.update { it.copy(errorMessage = msg) }
+            onBlocked?.invoke(msg)
+            return
+        }
+
+        ChargingTranscriptionWorker.cancelPendingWork(appContext)
+
+        activeJob = scope.launch {
+            transferMutex.withLock {
+                if (downloader.isSummaryModelReady()) {
+                    _state.update {
+                        it.copy(
+                            summaryReady = true,
+                            transferKind = ModelTransferKind.NONE,
+                            statusText = null,
+                            errorMessage = null
+                        )
+                    }
+                    return@withLock
+                }
+
+                val startMs = System.currentTimeMillis()
+                val freeMb = downloader.availableStorageMb()
+                val ramOk = downloader.hasRecommendedRamForSummaryModel(appContext)
+                DriftLog.i(LOG_CAT, "AI Summary LLM download start: freeStorageMb=$freeMb recommendedRam=$ramOk")
+                val wakeLock = acquireDownloadWakeLock()
+                _state.update {
+                    it.copy(
+                        transferKind = ModelTransferKind.DOWNLOADING_SUMMARY,
+                        progress = 0f,
+                        bytesTransferred = 0L,
+                        totalBytes = 0L,
+                        completedFiles = 0,
+                        totalFiles = downloader.summaryLlmAssets.size,
+                        currentFileName = "",
+                        statusText = "Starting ${ModelDownloader.SUMMARY_LLM_DISPLAY_NAME} AI summary model download...",
+                        errorMessage = null
+                    )
+                }
+
+                try {
+                    downloader.downloadSummaryModelDetailed { p ->
+                        val overall = ((p.completedFiles + p.fileProgress) / p.totalFiles.coerceAtLeast(1).toFloat())
+                            .coerceIn(0f, 1f)
+                        _state.update {
+                            it.copy(
+                                progress = overall,
+                                bytesTransferred = p.bytesTransferred,
+                                totalBytes = p.totalBytes,
+                                completedFiles = p.completedFiles,
+                                totalFiles = p.totalFiles,
+                                currentFileName = p.fileName,
+                                statusText = "Downloading ${ModelDownloader.SUMMARY_LLM_DISPLAY_NAME} (${p.completedFiles}/${p.totalFiles})"
+                            )
+                        }
+                    }
+                    val ready = downloader.isSummaryModelReady()
+                    DriftLog.i(LOG_CAT, "AI Summary LLM download finished: ready=$ready elapsedMs=${System.currentTimeMillis() - startMs}")
+                    _state.update {
+                        it.copy(
+                            standardReady = downloader.areModelsReady(),
+                            heavyReady = downloader.isHeavyModelReady(),
+                            summaryReady = ready,
+                            transferKind = ModelTransferKind.NONE,
+                            progress = 1f,
+                            statusText = null,
+                            errorMessage = null
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    DriftLog.w(LOG_CAT, "AI Summary LLM download cancelled by user; cleaning temp files")
+                    downloader.cleanupTempFilesForAssets(downloader.summaryLlmAssets)
+                    _state.update {
+                        it.copy(
+                            summaryReady = downloader.isSummaryModelReady(),
+                            transferKind = ModelTransferKind.NONE,
+                            progress = 0f,
+                            bytesTransferred = 0L,
+                            totalBytes = 0L,
+                            statusText = null,
+                            errorMessage = "AI Summary model download cancelled"
+                        )
+                    }
+                    throw ce
+                } catch (e: Throwable) {
+                    DriftLog.e(LOG_CAT, "AI Summary LLM download failed", e)
+                    downloader.cleanupTempFilesForAssets(downloader.summaryLlmAssets)
+                    _state.update {
+                        it.copy(
+                            summaryReady = downloader.isSummaryModelReady(),
+                            transferKind = ModelTransferKind.NONE,
+                            progress = 0f,
+                            bytesTransferred = 0L,
+                            totalBytes = 0L,
+                            statusText = null,
+                            errorMessage = "Download failed: ${e.message ?: "check internet & storage"}"
+                        )
+                    }
+                } finally {
+                    releaseWakeLock(wakeLock)
+                    activeJob = null
+                }
+            }
+        }
+    }
+
+    /**
+     * Safely removes the On-Device AI Summary LLM weights when no AI stage is actively using them.
+     */
+    fun removeSummaryModel(onRemoved: () -> Unit = {}) {
+        if (isBusy) return
+        if (AiPipelineGate.isAnyAiStageActive) {
+            DriftLog.w(LOG_CAT, "Blocked summary model removal: active AI stage running")
+            _state.update {
+                it.copy(errorMessage = "Wait for active transcription or summarization to finish before removing the AI Summary model.")
+            }
+            return
+        }
+
+        activeJob = scope.launch {
+            transferMutex.withLock {
+                _state.update {
+                    it.copy(
+                        transferKind = ModelTransferKind.REMOVING_SUMMARY,
+                        statusText = "Removing AI Summary model files...",
+                        errorMessage = null
+                    )
+                }
+                try {
+                    val freedBytes = downloader.deleteSummaryModel()
+                    DriftLog.i(LOG_CAT, "AI Summary LLM removed: freed=${formatBytes(freedBytes)}")
+                    onRemoved()
+                } finally {
+                    _state.update {
+                        it.copy(
+                            summaryReady = downloader.isSummaryModelReady(),
                             transferKind = ModelTransferKind.NONE,
                             progress = 0f,
                             bytesTransferred = 0L,

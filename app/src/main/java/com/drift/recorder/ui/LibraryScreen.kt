@@ -74,7 +74,9 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.drift.recorder.ai.LocalLlmSummarizer
 import com.drift.recorder.ai.LocalMeetingSummarizer
+import com.drift.recorder.ai.SummarizationProgressState
 import com.drift.recorder.ai.TranscriptionProgressState
 import com.drift.recorder.audio.PlaybackState
 import com.drift.recorder.data.ActionItemEntity
@@ -123,6 +125,9 @@ fun LibraryScreen(
     expandedActionItems: List<ActionItemEntity>,
     playback: PlaybackState,
     transcriptionProgress: TranscriptionProgressState,
+    summarizationProgress: SummarizationProgressState,
+    summaryModelReady: Boolean,
+    isModelTransferBusy: Boolean,
     searchQuery: String,
     onSearchChange: (String) -> Unit,
     onToggleExpandRecording: (RecordingEntity) -> Unit,
@@ -134,6 +139,7 @@ fun LibraryScreen(
     onTranscribeRecording: (RecordingEntity, Boolean) -> Unit,
     onCancelTranscription: () -> Unit,
     onSummarizeRecording: (RecordingEntity) -> Unit,
+    onDownloadSummaryModel: () -> Unit,
     onToggleActionItem: (recordingId: String, itemId: Long, completed: Boolean) -> Unit,
     onRenameSpeaker: (recordingId: String, oldLabel: String, newLabel: String) -> Unit,
     onUpdateTitleAndTag: (recordingId: String, title: String, tagLabel: String?, tagColorHex: String?) -> Unit,
@@ -1129,21 +1135,35 @@ fun LibraryScreen(
                                             }
                                         }
 
+                                        val isSummarizingThis = summarizationProgress.activeRecordingId == item.id
+                                        val isAnyAiBusy = isActivelyTranscribing ||
+                                            transcriptionProgress.isRunning ||
+                                            summarizationProgress.isRunning ||
+                                            isModelTransferBusy
+
                                         if (showSummaryPane) {
                                             Text(
-                                                text = if (expandedSummary != null) "REFRESH" else "SUMMARIZE",
-                                                color = DriftColors.BlueInk,
+                                                text = when {
+                                                    isSummarizingThis -> "SUMMARIZING..."
+                                                    expandedSummary != null -> "REFRESH"
+                                                    else -> "SUMMARIZE"
+                                                },
+                                                color = if (isAnyAiBusy) {
+                                                    DriftColors.InkBlack.copy(alpha = 0.4f)
+                                                } else {
+                                                    DriftColors.BlueInk
+                                                },
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 letterSpacing = 0.7.sp,
                                                 modifier = Modifier
-                                                    .clickable(enabled = !isActivelyTranscribing) { onSummarizeRecording(item) }
+                                                    .clickable(enabled = !isAnyAiBusy) { onSummarizeRecording(item) }
                                                     .padding(horizontal = 8.dp, vertical = 6.dp)
                                             )
                                         } else if (!item.audioDeleted) {
                                             Text(
                                                 text = if (isActivelyTranscribing) "WORKING..." else "RE-TRANSCRIBE",
-                                                color = if (isActivelyTranscribing) {
+                                                color = if (isAnyAiBusy) {
                                                     DriftColors.InkBlack.copy(alpha = 0.4f)
                                                 } else {
                                                     DriftColors.BlueInk
@@ -1152,7 +1172,7 @@ fun LibraryScreen(
                                                 fontWeight = FontWeight.Bold,
                                                 letterSpacing = 0.6.sp,
                                                 modifier = Modifier
-                                                    .clickable(enabled = !isActivelyTranscribing) {
+                                                    .clickable(enabled = !isAnyAiBusy) {
                                                         onTranscribeRecording(item, true)
                                                     }
                                                     .padding(horizontal = 8.dp, vertical = 6.dp)
@@ -1161,15 +1181,102 @@ fun LibraryScreen(
                                     }
 
                                     if (showSummaryPane) {
+                                        val isSummarizingThis = summarizationProgress.activeRecordingId == item.id
+                                        val isAnyAiBusy = isActivelyTranscribing ||
+                                            transcriptionProgress.isRunning ||
+                                            summarizationProgress.isRunning ||
+                                            isModelTransferBusy
+
+                                        if (isSummarizingThis && !isActivelyTranscribing) {
+                                            Surface(
+                                                color = DriftColors.IceWash.copy(alpha = 0.6f),
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(bottom = 10.dp)
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.padding(12.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = summarizationProgress.stage.ifBlank { "Generating AI summary..." },
+                                                        color = DriftColors.InkBlack,
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                    LinearProgressIndicator(
+                                                        progress = { summarizationProgress.progress.coerceIn(0.05f, 1f) },
+                                                        color = DriftColors.BlueInk,
+                                                        trackColor = DriftColors.CanvasWhite,
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        if (!summaryModelReady && !isActivelyTranscribing) {
+                                            Surface(
+                                                color = DriftColors.CanvasWhite,
+                                                shape = RoundedCornerShape(10.dp),
+                                                border = BorderStroke(1.dp, DriftColors.Hairline),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(bottom = 10.dp)
+                                            ) {
+                                                Column(
+                                                    modifier = Modifier.padding(11.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = "UPGRADE TO ON-DEVICE AI SUMMARIES",
+                                                        color = DriftColors.BlueInk,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        letterSpacing = 0.8.sp
+                                                    )
+                                                    Text(
+                                                        text = "Download the offline Qwen3 1.7B model (~977 MB) for coherent summaries, key takeaways, and smarter action-item detection. Runs sequentially after transcription so RAM stays safe.",
+                                                        color = DriftColors.InkBlack.copy(alpha = 0.72f),
+                                                        fontSize = 11.sp,
+                                                        lineHeight = 16.sp
+                                                    )
+                                                    OutlinedButton(
+                                                        onClick = onDownloadSummaryModel,
+                                                        enabled = !isAnyAiBusy,
+                                                        border = BorderStroke(1.dp, DriftColors.InkBlack),
+                                                        shape = RoundedCornerShape(18.dp),
+                                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .height(34.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = "DOWNLOAD AI SUMMARY MODEL (~977 MB)",
+                                                            color = DriftColors.InkBlack,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            letterSpacing = 0.7.sp
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
                                         if (expandedSummary == null) {
                                             OutlinedButton(
                                                 onClick = { onSummarizeRecording(item) },
+                                                enabled = !isAnyAiBusy,
                                                 border = BorderStroke(1.dp, DriftColors.InkBlack),
                                                 shape = RoundedCornerShape(20.dp),
                                                 modifier = Modifier.fillMaxWidth()
                                             ) {
                                                 Text(
-                                                    text = "GENERATE LOCAL SUMMARY & ACTION ITEMS",
+                                                    text = if (summaryModelReady) {
+                                                        "GENERATE AI SUMMARY & ACTION ITEMS"
+                                                    } else {
+                                                        "GENERATE QUICK SUMMARY & ACTION ITEMS"
+                                                    },
                                                     color = DriftColors.InkBlack,
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.SemiBold,
@@ -1177,8 +1284,14 @@ fun LibraryScreen(
                                                 )
                                             }
                                         } else {
+                                            val keyPoints = remember(expandedSummary.keyPointsJson) {
+                                                LocalMeetingSummarizer.parseStringList(expandedSummary.keyPointsJson)
+                                            }
                                             val decisions = remember(expandedSummary.decisionsJson) {
                                                 LocalMeetingSummarizer.parseStringList(expandedSummary.decisionsJson)
+                                            }
+                                            val isAiSummary = remember(expandedSummary.engineLabel) {
+                                                LocalLlmSummarizer.isAiSummaryEngine(expandedSummary.engineLabel)
                                             }
                                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                                 Surface(
@@ -1190,19 +1303,57 @@ fun LibraryScreen(
                                                         modifier = Modifier.padding(12.dp),
                                                         verticalArrangement = Arrangement.spacedBy(6.dp)
                                                     ) {
-                                                        Text(
-                                                            text = "WHAT WAS DISCUSSED",
-                                                            color = DriftColors.BlueInk,
-                                                            fontSize = 10.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            letterSpacing = 0.9.sp
-                                                        )
+                                                        Row(
+                                                            modifier = Modifier.fillMaxWidth(),
+                                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                                            verticalAlignment = Alignment.CenterVertically
+                                                        ) {
+                                                            Text(
+                                                                text = "WHAT WAS DISCUSSED",
+                                                                color = DriftColors.BlueInk,
+                                                                fontSize = 10.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                letterSpacing = 0.9.sp
+                                                            )
+                                                            Surface(
+                                                                color = if (isAiSummary) DriftColors.InkBlack else DriftColors.CanvasWhite,
+                                                                shape = RoundedCornerShape(6.dp),
+                                                                border = if (isAiSummary) null else BorderStroke(0.8.dp, DriftColors.Hairline)
+                                                            ) {
+                                                                Text(
+                                                                    text = if (isAiSummary) "AI SUMMARY" else "QUICK DRAFT",
+                                                                    color = if (isAiSummary) DriftColors.CanvasWhite else DriftColors.InkBlack.copy(alpha = 0.55f),
+                                                                    fontSize = 9.sp,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    letterSpacing = 0.6.sp,
+                                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                                )
+                                                            }
+                                                        }
                                                         Text(
                                                             text = expandedSummary.overview,
                                                             color = DriftColors.InkBlack,
                                                             fontSize = 13.sp,
                                                             lineHeight = 19.sp
                                                         )
+                                                        if (keyPoints.isNotEmpty()) {
+                                                            Spacer(Modifier.height(2.dp))
+                                                            Text(
+                                                                text = "KEY POINTS",
+                                                                color = DriftColors.BlueInk,
+                                                                fontSize = 10.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                letterSpacing = 0.9.sp
+                                                            )
+                                                            keyPoints.forEach { point ->
+                                                                Text(
+                                                                    text = "• $point",
+                                                                    color = DriftColors.InkBlack.copy(alpha = 0.88f),
+                                                                    fontSize = 12.sp,
+                                                                    lineHeight = 17.sp
+                                                                )
+                                                            }
+                                                        }
                                                         if (decisions.isNotEmpty()) {
                                                             Spacer(Modifier.height(2.dp))
                                                             Text(

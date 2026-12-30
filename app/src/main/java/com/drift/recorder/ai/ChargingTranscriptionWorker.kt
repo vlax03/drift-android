@@ -80,211 +80,273 @@ class ChargingTranscriptionWorker(
 
         DriftLog.i(LOG_CAT, "Worker started: target=${DriftLog.shortId(targetId)} forceRestart=$forceRestart attempt=$runAttemptCount")
 
-        try {
-            while (!isStopped && !modelManager.isBusy) {
-                val settings = DriftSettingsStore.get(applicationContext).current
-                val targets: List<RecordingEntity> = if (!targetId.isNullOrBlank()) {
-                    if (targetId in processedIds) emptyList()
-                    else listOfNotNull(dao.getRecordingById(targetId))
-                } else {
-                    dao.getPendingTranscriptions().filterNot { it.id in processedIds }
-                }
-
-                if (targets.isEmpty()) break
-
-                runCatching {
-                    setForeground(
-                        buildForegroundInfo(
-                            if (targets.size == 1) "Transcribing ${targets[0].title}..."
-                            else "Preparing local transcription (${targets.size} queued)..."
-                        )
-                    )
-                }.onFailure { err ->
-                    DriftLog.w(LOG_CAT, "setForeground unavailable (running without FGS)", err)
-                }
-
-                targets.forEachIndexed { idx, rec ->
-                    if (isStopped || modelManager.isBusy) {
-                        DriftLog.w(LOG_CAT, "Worker paused before rec=${DriftLog.shortId(rec.id)} isStopped=$isStopped modelBusy=${modelManager.isBusy}")
-                        TranscriptionProgressTracker.onFinish()
-                        return@withLock Result.retry()
-                    }
-                    processedIds += rec.id
-                    val recStartMs = System.currentTimeMillis()
-                    val rid = DriftLog.shortId(rec.id)
-
-                    if (!cryptoStore.hasAudioFile(rec.id)) {
-                        DriftLog.w(LOG_CAT, "rec=$rid missing encrypted audio file; marking NEEDS_REVIEW")
-                        cryptoStore.deleteTranscriptionCheckpoint(rec.id)
-                        dao.updateTranscriptionResult(
-                            id = rec.id,
-                            status = TranscriptionStatus.NEEDS_REVIEW,
-                            summary = "Audio file missing before transcription",
-                            audioDeleted = true,
-                            audioBytesFreed = 0L,
-                            syncStatus = SyncStatus.NOT_SYNCED
-                        )
-                        return@forEachIndexed
+        var shouldTriggerSync = false
+        val workResult: Result = AiPipelineGate.withExclusiveAiStage {
+            try {
+                while (!isStopped && !modelManager.isBusy) {
+                    val settings = DriftSettingsStore.get(applicationContext).current
+                    val targets: List<RecordingEntity> = if (!targetId.isNullOrBlank()) {
+                        if (targetId in processedIds) emptyList()
+                        else listOfNotNull(dao.getRecordingById(targetId))
+                    } else {
+                        dao.getPendingTranscriptions().filterNot { it.id in processedIds }
                     }
 
-                    currentRecordingId = rec.id
-                    val totalPcmBytes = cryptoStore.getDecryptedPcmByteSize(rec.id)
-                    val totalExpectedSamples = (totalPcmBytes / 2L).coerceAtLeast(0L)
-                    val totalWindows = computeWindowCount(totalExpectedSamples, WINDOW_MAX_SAMPLES)
-                    DriftLog.i(
-                        LOG_CAT,
-                        "rec=$rid start pcmBytes=$totalPcmBytes durSec=${totalExpectedSamples / SAMPLE_RATE} windows=$totalWindows heavyPref=${settings.useHeavyAsrModel}"
-                    )
+                    if (targets.isEmpty()) break
 
-                    TranscriptionProgressTracker.onStart(rec.id, rec.title, totalWindows)
-                    dao.updateStatus(rec.id, TranscriptionStatus.TRANSCRIBING)
                     runCatching {
                         setForeground(
                             buildForegroundInfo(
-                                "Transcribing ${idx + 1}/${targets.size}: ${rec.title}"
+                                if (targets.size == 1) "Transcribing ${targets[0].title}..."
+                                else "Preparing local transcription (${targets.size} queued)..."
                             )
                         )
+                    }.onFailure { err ->
+                        DriftLog.w(LOG_CAT, "setForeground unavailable (running without FGS)", err)
                     }
 
-                    val timeline = cryptoStore.readTimelineIndex(rec.id)
-                    val shouldRestartFresh = forceRestart && rec.id == targetId
-                    val runOutcome = processEncryptedRecordingWithCheckpoints(
-                        recording = rec,
-                        totalExpectedSamples = totalExpectedSamples,
-                        totalWindows = totalWindows,
-                        forceFreshStart = shouldRestartFresh,
-                        timeline = timeline,
-                        cryptoStore = cryptoStore,
-                        dao = dao,
-                        diarizer = diarizer,
-                        downloader = downloader,
-                        settings = settings,
-                        wakeLock = wakeLock,
-                        modelManager = modelManager
-                    )
-
-                    if (!runOutcome.completedFully || isStopped || modelManager.isBusy) {
-                        // Completed windows are already checkpointed in Room + .ckpt; mark resumable
-                        val progressNote = if (runOutcome.processedSamples > 0L && totalExpectedSamples > 0L) {
-                            val doneMs = (runOutcome.processedSamples * 1000L) / SAMPLE_RATE
-                            val totalMs = (totalExpectedSamples * 1000L) / SAMPLE_RATE
-                            "Paused at ${formatMinSec(doneMs)} / ${formatMinSec(totalMs)} — will resume"
-                        } else {
-                            rec.validationSummary
+                    targets.forEachIndexed { idx, rec ->
+                        if (isStopped || modelManager.isBusy) {
+                            DriftLog.w(LOG_CAT, "Worker paused before rec=${DriftLog.shortId(rec.id)} isStopped=$isStopped modelBusy=${modelManager.isBusy}")
+                            TranscriptionProgressTracker.onFinish()
+                            return@withExclusiveAiStage Result.retry()
                         }
-                        DriftLog.w(
-                            LOG_CAT,
-                            "rec=$rid interrupted processedSamples=${runOutcome.processedSamples}/$totalExpectedSamples isStopped=$isStopped modelBusy=${modelManager.isBusy}"
-                        )
-                        dao.updateStatusWithSummary(rec.id, TranscriptionStatus.PENDING_CHARGE, progressNote)
-                        TranscriptionProgressTracker.onFinish(rec.id)
-                        currentRecordingId = null
-                        return@withLock Result.retry()
-                    }
+                        processedIds += rec.id
+                        val recStartMs = System.currentTimeMillis()
+                        val rid = DriftLog.shortId(rec.id)
 
-                    // All windows complete -> remove checkpoint and finalize validation + summary
-                    cryptoStore.deleteTranscriptionCheckpoint(rec.id)
-
-                    val persisted = dao.getSegmentsOnce(rec.id)
-                    if (runOutcome.processedSamples == 0L) {
-                        DriftLog.i(LOG_CAT, "rec=$rid had 0 audio samples; marked VERIFIED")
-                        dao.updateTranscriptionResult(
-                            id = rec.id,
-                            status = TranscriptionStatus.VERIFIED,
-                            summary = "No speech audio captured",
-                            audioDeleted = false,
-                            audioBytesFreed = 0L,
-                            syncStatus = SyncStatus.NOT_SYNCED
-                        )
-                        TranscriptionProgressTracker.onFinish(rec.id)
-                        currentRecordingId = null
-                        return@forEachIndexed
-                    }
-
-                    val effectiveSpeechMs = if (rec.speechDurationMs > 0L) {
-                        rec.speechDurationMs
-                    } else {
-                        (runOutcome.processedSamples * 1000L) / SAMPLE_RATE
-                    }
-                    val validation = TranscriptValidator.validate(persisted, effectiveSpeechMs)
-
-                    // Run 100% local on-device summarizer immediately so Overview, Decisions,
-                    // Action Items by party, and Deadlines are ready on-phone and for sync.
-                    if (settings.autoSummarizeAfterTranscript && persisted.isNotEmpty()) {
-                        TranscriptionProgressTracker.onProgress(
-                            recordingId = rec.id,
-                            stage = "Summarizing locally...",
-                            progress = 0.97f,
-                            currentWindow = totalWindows,
-                            totalWindows = totalWindows
-                        )
-                        runCatching {
-                            setForeground(buildForegroundInfo("Summarizing locally: ${rec.title}"))
-                        }
-                        val sumStartMs = System.currentTimeMillis()
-                        runCatching {
-                            val summaryResult = LocalMeetingSummarizer.summarize(rec, persisted)
-                            dao.upsertSummary(summaryResult.summary)
-                            dao.deleteActionItemsForRecording(rec.id)
-                            if (summaryResult.actionItems.isNotEmpty()) {
-                                dao.insertActionItems(summaryResult.actionItems)
-                            }
-                            DriftLog.i(
-                                LOG_CAT,
-                                "rec=$rid summarized decisions=${summaryResult.decisions.size} actions=${summaryResult.actionItems.size} in ${System.currentTimeMillis() - sumStartMs}ms"
+                        if (!cryptoStore.hasAudioFile(rec.id)) {
+                            DriftLog.w(LOG_CAT, "rec=$rid missing encrypted audio file; marking NEEDS_REVIEW")
+                            cryptoStore.deleteTranscriptionCheckpoint(rec.id)
+                            dao.updateTranscriptionResult(
+                                id = rec.id,
+                                status = TranscriptionStatus.NEEDS_REVIEW,
+                                summary = "Audio file missing before transcription",
+                                audioDeleted = true,
+                                audioBytesFreed = 0L,
+                                syncStatus = SyncStatus.NOT_SYNCED
                             )
-                        }.onFailure { err ->
-                            DriftLog.w(LOG_CAT, "rec=$rid local summarization failed", err)
+                            return@forEachIndexed
                         }
-                    }
 
-                    if (validation.isValid) {
-                        val freedBytes = if (settings.autoDeleteAudioAfterValidation) {
-                            cryptoStore.deleteRecording(rec.id)
-                        } else {
-                            0L
-                        }
-                        val overlapCount = persisted.count { it.isOverlapping }
-                        val summaryWithOverlap = if (overlapCount > 0) {
-                            "${validation.summary} · $overlapCount overlap${if (overlapCount == 1) "" else "s"} isolated"
-                        } else {
-                            validation.summary
-                        }
-                        dao.updateTranscriptionResult(
-                            id = rec.id,
-                            status = TranscriptionStatus.VERIFIED,
-                            summary = summaryWithOverlap,
-                            audioDeleted = freedBytes > 0L,
-                            audioBytesFreed = freedBytes,
-                            syncStatus = SyncStatus.PENDING_SYNC
-                        )
+                        currentRecordingId = rec.id
+                        val totalPcmBytes = cryptoStore.getDecryptedPcmByteSize(rec.id)
+                        val totalExpectedSamples = (totalPcmBytes / 2L).coerceAtLeast(0L)
+                        val totalWindows = computeWindowCount(totalExpectedSamples, WINDOW_MAX_SAMPLES)
                         DriftLog.i(
                             LOG_CAT,
-                            "rec=$rid VERIFIED segs=${persisted.size} overlaps=$overlapCount totalElapsedMs=${System.currentTimeMillis() - recStartMs}"
+                            "rec=$rid start pcmBytes=$totalPcmBytes durSec=${totalExpectedSamples / SAMPLE_RATE} windows=$totalWindows heavyPref=${settings.useHeavyAsrModel}"
                         )
-                    } else {
-                        dao.updateTranscriptionResult(
-                            id = rec.id,
-                            status = TranscriptionStatus.NEEDS_REVIEW,
-                            summary = validation.summary,
-                            audioDeleted = false,
-                            audioBytesFreed = 0L,
-                            syncStatus = SyncStatus.NOT_SYNCED
+
+                        TranscriptionProgressTracker.onStart(rec.id, rec.title, totalWindows)
+                        dao.updateStatus(rec.id, TranscriptionStatus.TRANSCRIBING)
+                        runCatching {
+                            setForeground(
+                                buildForegroundInfo(
+                                    "Transcribing ${idx + 1}/${targets.size}: ${rec.title}"
+                                )
+                            )
+                        }
+
+                        val timeline = cryptoStore.readTimelineIndex(rec.id)
+                        val shouldRestartFresh = forceRestart && rec.id == targetId
+                        // Stage 1: Transcribe & diarize (releases all ONNX models before returning)
+                        val runOutcome = processEncryptedRecordingWithCheckpoints(
+                            recording = rec,
+                            totalExpectedSamples = totalExpectedSamples,
+                            totalWindows = totalWindows,
+                            forceFreshStart = shouldRestartFresh,
+                            timeline = timeline,
+                            cryptoStore = cryptoStore,
+                            dao = dao,
+                            diarizer = diarizer,
+                            downloader = downloader,
+                            settings = settings,
+                            wakeLock = wakeLock,
+                            modelManager = modelManager
                         )
-                        DriftLog.w(
-                            LOG_CAT,
-                            "rec=$rid NEEDS_REVIEW reason=${validation.failureReason} segs=${persisted.size} totalElapsedMs=${System.currentTimeMillis() - recStartMs}"
-                        )
+
+                        if (!runOutcome.completedFully || isStopped || modelManager.isBusy) {
+                            // Completed windows are already checkpointed in Room + .ckpt; mark resumable
+                            val progressNote = if (runOutcome.processedSamples > 0L && totalExpectedSamples > 0L) {
+                                val doneMs = (runOutcome.processedSamples * 1000L) / SAMPLE_RATE
+                                val totalMs = (totalExpectedSamples * 1000L) / SAMPLE_RATE
+                                "Paused at ${formatMinSec(doneMs)} / ${formatMinSec(totalMs)} — will resume"
+                            } else {
+                                rec.validationSummary
+                            }
+                            DriftLog.w(
+                                LOG_CAT,
+                                "rec=$rid interrupted processedSamples=${runOutcome.processedSamples}/$totalExpectedSamples isStopped=$isStopped modelBusy=${modelManager.isBusy}"
+                            )
+                            dao.updateStatusWithSummary(rec.id, TranscriptionStatus.PENDING_CHARGE, progressNote)
+                            TranscriptionProgressTracker.onFinish(rec.id)
+                            currentRecordingId = null
+                            return@withExclusiveAiStage Result.retry()
+                        }
+
+                        // All ASR windows complete & native ONNX sessions released -> clear checkpoint
+                        cryptoStore.deleteTranscriptionCheckpoint(rec.id)
+
+                        val persisted = dao.getSegmentsOnce(rec.id)
+                        if (runOutcome.processedSamples == 0L) {
+                            DriftLog.i(LOG_CAT, "rec=$rid had 0 audio samples; marked VERIFIED")
+                            dao.updateTranscriptionResult(
+                                id = rec.id,
+                                status = TranscriptionStatus.VERIFIED,
+                                summary = "No speech audio captured",
+                                audioDeleted = false,
+                                audioBytesFreed = 0L,
+                                syncStatus = SyncStatus.NOT_SYNCED
+                            )
+                            TranscriptionProgressTracker.onFinish(rec.id)
+                            currentRecordingId = null
+                            return@forEachIndexed
+                        }
+
+                        val effectiveSpeechMs = if (rec.speechDurationMs > 0L) {
+                            rec.speechDurationMs
+                        } else {
+                            (runOutcome.processedSamples * 1000L) / SAMPLE_RATE
+                        }
+                        val validation = TranscriptValidator.validate(persisted, effectiveSpeechMs)
+
+                        // Stage 2: Summarization starts ONLY AFTER Stage 1 ASR is 100% done and
+                        // native speech models are released so ASR + LLM never overlap in RAM.
+                        if (settings.autoSummarizeAfterTranscript && persisted.isNotEmpty() && !isStopped && !modelManager.isBusy) {
+                            System.gc()
+                            refreshWakeLock(wakeLock)
+                            SummarizationProgressTracker.onStart(rec.id, "Preparing AI summary...")
+                            TranscriptionProgressTracker.onProgress(
+                                recordingId = rec.id,
+                                stage = "Stage 2/2 · Summarizing locally...",
+                                progress = 0.90f,
+                                currentWindow = totalWindows,
+                                totalWindows = totalWindows
+                            )
+                            runCatching {
+                                setForeground(buildForegroundInfo("Summarizing locally: ${rec.title}"))
+                            }
+                            val sumStartMs = System.currentTimeMillis()
+                            try {
+                                runCatching {
+                                    val summaryResult = LocalLlmSummarizer.summarizeBestAvailable(
+                                        context = applicationContext,
+                                        recording = rec,
+                                        segments = persisted,
+                                        settings = settings,
+                                        onProgress = { stage, frac ->
+                                            SummarizationProgressTracker.onProgress(rec.id, stage, frac)
+                                            val combined = 0.90f + frac.coerceIn(0f, 1f) * 0.09f
+                                            TranscriptionProgressTracker.onProgress(
+                                                recordingId = rec.id,
+                                                stage = "Stage 2/2 · $stage",
+                                                progress = combined,
+                                                currentWindow = totalWindows,
+                                                totalWindows = totalWindows
+                                            )
+                                            updateNotification("${rec.title} · $stage")
+                                        },
+                                        isCancelled = { isStopped || modelManager.isBusy }
+                                    )
+                                    dao.upsertSummary(summaryResult.summary)
+                                    dao.deleteActionItemsForRecording(rec.id)
+                                    if (summaryResult.actionItems.isNotEmpty()) {
+                                        dao.insertActionItems(summaryResult.actionItems)
+                                    }
+                                    DriftLog.i(
+                                        LOG_CAT,
+                                        "rec=$rid summarized engine=${summaryResult.summary.engineLabel} points=${summaryResult.keyPoints.size} decisions=${summaryResult.decisions.size} actions=${summaryResult.actionItems.size} in ${System.currentTimeMillis() - sumStartMs}ms"
+                                    )
+                                }.onFailure { err ->
+                                    DriftLog.w(LOG_CAT, "rec=$rid local summarization failed", err)
+                                }
+                            } finally {
+                                SummarizationProgressTracker.onFinish(rec.id)
+                                System.gc()
+                            }
+                        }
+
+                        if (validation.isValid) {
+                            val freedBytes = if (settings.autoDeleteAudioAfterValidation) {
+                                cryptoStore.deleteRecording(rec.id)
+                            } else {
+                                0L
+                            }
+                            val overlapCount = persisted.count { it.isOverlapping }
+                            val summaryWithOverlap = if (overlapCount > 0) {
+                                "${validation.summary} · $overlapCount overlap${if (overlapCount == 1) "" else "s"} isolated"
+                            } else {
+                                validation.summary
+                            }
+                            // Mark PENDING_SYNC only after BOTH transcription & summary have completed
+                            dao.updateTranscriptionResult(
+                                id = rec.id,
+                                status = TranscriptionStatus.VERIFIED,
+                                summary = summaryWithOverlap,
+                                audioDeleted = freedBytes > 0L,
+                                audioBytesFreed = freedBytes,
+                                syncStatus = SyncStatus.PENDING_SYNC
+                            )
+                            shouldTriggerSync = true
+                            DriftLog.i(
+                                LOG_CAT,
+                                "rec=$rid VERIFIED segs=${persisted.size} overlaps=$overlapCount totalElapsedMs=${System.currentTimeMillis() - recStartMs}"
+                            )
+                        } else {
+                            dao.updateTranscriptionResult(
+                                id = rec.id,
+                                status = TranscriptionStatus.NEEDS_REVIEW,
+                                summary = validation.summary,
+                                audioDeleted = false,
+                                audioBytesFreed = 0L,
+                                syncStatus = SyncStatus.NOT_SYNCED
+                            )
+                            DriftLog.w(
+                                LOG_CAT,
+                                "rec=$rid NEEDS_REVIEW reason=${validation.failureReason} segs=${persisted.size} totalElapsedMs=${System.currentTimeMillis() - recStartMs}"
+                            )
+                        }
+                        TranscriptionProgressTracker.onFinish(rec.id)
+                        currentRecordingId = null
                     }
-                    TranscriptionProgressTracker.onFinish(rec.id)
-                    currentRecordingId = null
+
+                    if (!targetId.isNullOrBlank()) break
                 }
-
-                if (!targetId.isNullOrBlank()) break
+                Result.success()
+            } catch (ce: CancellationException) {
+                DriftLog.w(LOG_CAT, "Worker cancelled during rec=${DriftLog.shortId(currentRecordingId)}")
+                currentRecordingId?.let { id ->
+                    runCatching { dao.updateStatus(id, TranscriptionStatus.PENDING_CHARGE) }
+                }
+                SummarizationProgressTracker.onFinish()
+                TranscriptionProgressTracker.onFinish()
+                throw ce
+            } catch (err: Throwable) {
+                DriftLog.e(LOG_CAT, "Worker failed for rec=${DriftLog.shortId(currentRecordingId)}", err)
+                currentRecordingId?.let { id ->
+                    val reason = err.message?.take(100)?.let { "Interrupted ($it) — retrying" }
+                        ?: "Interrupted — retrying"
+                    runCatching { dao.updateStatusWithSummary(id, TranscriptionStatus.PENDING_CHARGE, reason) }
+                }
+                SummarizationProgressTracker.onFinish()
+                TranscriptionProgressTracker.onFinish()
+                Result.retry()
+            } finally {
+                SummarizationProgressTracker.onFinish()
+                TranscriptionProgressTracker.onFinish()
+                releaseWakeLock(wakeLock)
             }
+        }
 
+        // Stage 3: Trigger ONE unified cloud/Drive sync ONLY AFTER the exclusive AI lock has
+        // been released and both transcription + summarization have completely finished.
+        if (workResult == Result.success()) {
             val finalSettings = DriftSettingsStore.get(applicationContext).current
-            SyncCoordinator.triggerAllEnabledSyncs(applicationContext, finalSettings)
+            if (shouldTriggerSync) {
+                DriftLog.i(LOG_CAT, "Stage 3: transcription & summary complete; triggering single cloud/Drive sync")
+                SyncCoordinator.triggerAllEnabledSyncs(applicationContext, finalSettings)
+            }
 
             // If we ran a single-recording job, re-enqueue any other pending recordings so nothing is stranded
             if (!targetId.isNullOrBlank() && finalSettings.autoTranscribeAfterCapture && !modelManager.isBusy) {
@@ -294,28 +356,9 @@ class ChargingTranscriptionWorker(
                     scheduleQueue(applicationContext, finalSettings, replaceExisting = false)
                 }
             }
-
-            return@withLock Result.success()
-        } catch (ce: CancellationException) {
-            DriftLog.w(LOG_CAT, "Worker cancelled during rec=${DriftLog.shortId(currentRecordingId)}")
-            currentRecordingId?.let { id ->
-                runCatching { dao.updateStatus(id, TranscriptionStatus.PENDING_CHARGE) }
-            }
-            TranscriptionProgressTracker.onFinish()
-            throw ce
-        } catch (err: Throwable) {
-            DriftLog.e(LOG_CAT, "Worker failed for rec=${DriftLog.shortId(currentRecordingId)}", err)
-            currentRecordingId?.let { id ->
-                val reason = err.message?.take(100)?.let { "Interrupted ($it) — retrying" }
-                    ?: "Interrupted — retrying"
-                runCatching { dao.updateStatusWithSummary(id, TranscriptionStatus.PENDING_CHARGE, reason) }
-            }
-            TranscriptionProgressTracker.onFinish()
-            return@withLock Result.retry()
-        } finally {
-            TranscriptionProgressTracker.onFinish()
-            releaseWakeLock(wakeLock)
         }
+
+        return@withLock workResult
     }
 
     private data class WindowedRunOutcome(

@@ -69,10 +69,6 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     buildFeatures {
         compose = true
         buildConfig = true
@@ -80,6 +76,12 @@ android {
 
     androidResources {
         noCompress += listOf("onnx", "ort", "txt", "bin")
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
     }
 }
 
@@ -101,6 +103,9 @@ dependencies {
 
     // Local English Speech-to-Text (Moonshine v2 Base), Silero VAD & NeMo SpeakerNet
     implementation("com.github.k2-fsa.sherpa-onnx:sherpa-onnx:v2.0.1")
+
+    // On-device LLM inference for coherent meeting summaries & action items (LiteRT-LM)
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.20.1")
 
     // Hardware-backed Encryption (replaces deprecated androidx.security:security-crypto)
     implementation("com.google.crypto.tink:tink-android:1.16.0")

@@ -83,9 +83,11 @@ class DriftReleaseGuardTest {
     @Test
     fun modelCatalogsHaveValidHashesUniquePathsAndMatchBundlerScript() {
         val shaRegex = Regex("^[0-9a-f]{64}$")
-        val allAssets = ModelDownloader.STANDARD_ASSETS + ModelDownloader.HEAVY_ASR_ASSETS
+        val allAssets = ModelDownloader.STANDARD_ASSETS +
+            ModelDownloader.HEAVY_ASR_ASSETS +
+            ModelDownloader.SUMMARY_LLM_ASSETS
 
-        // No duplicate relative paths across Standard + Heavy tiers
+        // No duplicate relative paths across Standard + Heavy + AI Summary tiers
         assertEquals(
             "Duplicate relativePath detected in model catalogs",
             allAssets.size,
@@ -135,6 +137,8 @@ class DriftReleaseGuardTest {
         val root = repoRoot()
         val proguard = File(root, "app/proguard-rules.pro").readText()
         assertTrue("ProGuard must keep sherpa-onnx JNI classes", proguard.contains("com.k2fsa.sherpa.onnx.**"))
+        assertTrue("ProGuard must keep LiteRT-LM JNI classes", proguard.contains("com.google.ai.edge.litertlm.**"))
+        assertTrue("ProGuard must keep RoomDatabase subclasses", proguard.contains("androidx.room.RoomDatabase"))
         assertTrue("ProGuard must keep Room data entities/DAOs", proguard.contains("com.drift.recorder.data.**"))
         assertTrue("ProGuard must keep sync workers", proguard.contains("com.drift.recorder.sync.**"))
         assertTrue("ProGuard must keep ChargingTranscriptionWorker", proguard.contains("ChargingTranscriptionWorker"))

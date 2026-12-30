@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import com.drift.recorder.data.DriftDatabase
 import com.drift.recorder.data.InputValidator
 import com.drift.recorder.data.SyncStatus
+import com.drift.recorder.data.TranscriptionStatus
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.api.Scope
@@ -411,7 +412,7 @@ object GoogleDriveApiClient {
             var skippedSynced = 0
             for (rec in recs) {
                 val segs = segsByRec[rec.id].orEmpty()
-                if (segs.isEmpty()) continue
+                if (segs.isEmpty() || !isRecordingReadyForDriveUpload(rec.transcriptionStatus)) continue
                 if (!shouldUploadMeetingFiles(rec.syncStatus, forceFullSync)) {
                     skippedSynced++
                     continue
@@ -556,6 +557,9 @@ object GoogleDriveApiClient {
 
     internal fun escapeDriveQueryLiteral(value: String): String =
         value.replace("\\", "\\\\").replace("'", "\\'")
+
+    internal fun isRecordingReadyForDriveUpload(transcriptionStatus: String): Boolean =
+        transcriptionStatus == TranscriptionStatus.VERIFIED
 
     internal fun buildMeetingFileBaseName(dateSlug: String, title: String): String {
         val safeTitle = InputValidator.safeExportFilename(title).take(48)

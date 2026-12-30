@@ -9,6 +9,9 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import com.drift.recorder.ai.AiPipelineGate
+import com.drift.recorder.ai.ModelManager
+import com.drift.recorder.data.DriftLog
 import com.drift.recorder.data.DriftSettings
 import com.drift.recorder.data.DriftSettingsStore
 import java.util.concurrent.TimeUnit
@@ -23,6 +26,10 @@ class GoogleDriveSyncWorker(
 ) : CoroutineWorker(appContext, params) {
 
     override suspend fun doWork(): Result {
+        if (AiPipelineGate.shouldDeferBackgroundSync(ModelManager.get(applicationContext).isBusy)) {
+            DriftLog.i("DriveSync", "Deferring Drive sync until active transcription/summarization completes")
+            return Result.retry()
+        }
         val settingsStore = DriftSettingsStore.get(applicationContext)
         val settings = settingsStore.current
         if (!settings.isDriveLocationReady) return Result.success()

@@ -14,6 +14,8 @@ data class DriftSettings(
     val transcribeOnlyOnWifi: Boolean = false,
     /** Default ON: automatically generates local summary, action items, and deadlines after transcription. */
     val autoSummarizeAfterTranscript: Boolean = true,
+    /** Default ON: use the downloaded LiteRT-LM on-device LLM for coherent summaries when installed & RAM permits. */
+    val useLocalLlmSummary: Boolean = true,
     /** Default OFF: keep original audio files until the user manually deletes them in Library. */
     val autoDeleteAudioAfterValidation: Boolean = false,
     /** Default OFF: record full unmodified audio unless the user explicitly enables silence trimming. */
@@ -94,6 +96,7 @@ class DriftSettingsStore private constructor(context: Context) {
         transcribeOnlyWhenCharging = prefs.getBoolean(KEY_CHARGING_ONLY, false),
         transcribeOnlyOnWifi = prefs.getBoolean(KEY_TRANSCRIBE_WIFI_ONLY, false),
         autoSummarizeAfterTranscript = prefs.getBoolean(KEY_AUTO_SUMMARIZE, true),
+        useLocalLlmSummary = prefs.getBoolean(KEY_USE_LOCAL_LLM_SUMMARY, true),
         autoDeleteAudioAfterValidation = prefs.getBoolean(KEY_AUTO_DELETE, false),
         trimSilenceDuringCapture = prefs.getBoolean(KEY_TRIM_SILENCE, false),
         audioCuesEnabled = prefs.getBoolean(KEY_AUDIO_CUES, true),
@@ -127,6 +130,7 @@ class DriftSettingsStore private constructor(context: Context) {
                 .putBoolean(KEY_CHARGING_ONLY, next.transcribeOnlyWhenCharging)
                 .putBoolean(KEY_TRANSCRIBE_WIFI_ONLY, next.transcribeOnlyOnWifi)
                 .putBoolean(KEY_AUTO_SUMMARIZE, next.autoSummarizeAfterTranscript)
+                .putBoolean(KEY_USE_LOCAL_LLM_SUMMARY, next.useLocalLlmSummary)
                 .putBoolean(KEY_AUTO_DELETE, next.autoDeleteAudioAfterValidation)
                 .putBoolean(KEY_TRIM_SILENCE, next.trimSilenceDuringCapture)
                 .putBoolean(KEY_AUDIO_CUES, next.audioCuesEnabled)
@@ -170,6 +174,7 @@ class DriftSettingsStore private constructor(context: Context) {
         private const val KEY_CHARGING_ONLY = "transcribe_only_when_charging"
         private const val KEY_TRANSCRIBE_WIFI_ONLY = "transcribe_only_on_wifi"
         private const val KEY_AUTO_SUMMARIZE = "auto_summarize_after_transcript"
+        private const val KEY_USE_LOCAL_LLM_SUMMARY = "use_local_llm_summary"
         private const val KEY_AUTO_DELETE = "auto_delete_audio_after_validation"
         private const val KEY_TRIM_SILENCE = "trim_silence_during_capture"
         private const val KEY_AUDIO_CUES = "audio_cues_enabled"
