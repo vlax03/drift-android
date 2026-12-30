@@ -32,75 +32,13 @@ class ModelDownloader(context: Context) {
     private val appContext = context.applicationContext
     val modelsDir = File(appContext.filesDir, "models_v3").apply { mkdirs() }
 
-    val requiredAssets = listOf(
-        ModelAsset(
-            relativePath = "silero_vad.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/silero_vad.onnx",
-            expectedSha256 = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
-        ),
-        ModelAsset(
-            relativePath = "parakeet/encoder.int8.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/encoder.int8.onnx",
-            expectedSha256 = "928beda4b0aeebed5f577a60d7047a798228073fc3d32782ed3e7526f5760353"
-        ),
-        ModelAsset(
-            relativePath = "parakeet/decoder.int8.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/decoder.int8.onnx",
-            expectedSha256 = "4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41"
-        ),
-        ModelAsset(
-            relativePath = "parakeet/joiner.int8.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/joiner.int8.onnx",
-            expectedSha256 = "77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428"
-        ),
-        ModelAsset(
-            relativePath = "parakeet/tokens.txt",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/tokens.txt",
-            expectedSha256 = "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d"
-        ),
-        ModelAsset(
-            relativePath = "pyannote_segmentation.int8.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/pyannote_segmentation.int8.onnx",
-            expectedSha256 = "d582f4b4c6b48205de7e0643c57df0df5615a3c176189be3fc461e9d18827b5d"
-        ),
-        ModelAsset(
-            relativePath = "speaker_en_eres2net.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/speaker_en_eres2net.onnx",
-            expectedSha256 = "c4947caf150b8502fdd75bbe4089b971ab1ec42e90ee3ba547faca2cde44d9ee"
-        ),
-        ModelAsset(
-            relativePath = "voxlock/enroll.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/enroll.onnx",
-            expectedSha256 = "5d06048c156bb8cd422d29848e6d38fb26a7b39f6f7fd92eccf2a6ed1ce003c6"
-        ),
-        ModelAsset(
-            relativePath = "voxlock/chunk_int8.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v3/chunk_int8.onnx",
-            expectedSha256 = "df61a9d0062b0adbcf1182302b1eb8b815f15ac47ea4923e8e164c1aff64121d"
-        )
-    )
+    val requiredAssets: List<ModelAsset> = STANDARD_ASSETS
 
     /**
      * Optional Heavy FP16 tier (~1.22 GB disk, ~1.6 GB RAM): full-precision Parakeet TDT 0.6B v2
      * weights with zero INT8 quantization loss for maximum transcription accuracy.
      */
-    val heavyAsrAssets = listOf(
-        ModelAsset(
-            relativePath = "parakeet_fp16/encoder.fp16.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v3-heavy/encoder.fp16.onnx",
-            expectedSha256 = "bb1cc16e8223472b36bd637e2f77725d62b9895eaf609fec6cc91183e2753e38"
-        ),
-        ModelAsset(
-            relativePath = "parakeet_fp16/decoder.fp16.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v3-heavy/decoder.fp16.onnx",
-            expectedSha256 = "45b04b71eb29dddeeb560e13a515291615bc541f8f5e9e336004956c0ce1a538"
-        ),
-        ModelAsset(
-            relativePath = "parakeet_fp16/joiner.fp16.onnx",
-            url = "https://github.com/vlax03/drift-android/releases/download/models-v3-heavy/joiner.fp16.onnx",
-            expectedSha256 = "5d9d840eff9a3f3724ebce6d84c52038ee4664a08955c5a69d277f2d9733f9b1"
-        )
-    )
+    val heavyAsrAssets: List<ModelAsset> = HEAVY_ASR_ASSETS
 
     private val standardManifestFile = File(modelsDir, STANDARD_MANIFEST_NAME)
     private val heavyManifestFile = File(modelsDir, HEAVY_MANIFEST_NAME)
@@ -388,6 +326,72 @@ class ModelDownloader(context: Context) {
         const val MIN_AVAILABLE_HEAVY_RAM_BYTES = 1_800_000_000L
         private const val STANDARD_MANIFEST_NAME = "standard.verified"
         private const val HEAVY_MANIFEST_NAME = "heavy.verified"
+
+        val STANDARD_ASSETS: List<ModelAsset> = listOf(
+            ModelAsset(
+                relativePath = "silero_vad.onnx",
+                url = "https://github.com/vlax03/drift-android/releases/download/models-v3/silero_vad.onnx",
+                expectedSha256 = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+            ),
+            ModelAsset(
+                relativePath = "parakeet/encoder.int8.onnx",
+                url = "https://github.com/vlax03/drift-android/releases/download/models-v3/encoder.int8.onnx",
+                expectedSha256 = "928beda4b0aeebed5f577a60d7047a798228073fc3d32782ed3e7526f5760353"
+            ),
+            ModelAsset(
+                relativePath = "parakeet/decoder.int8.onnx",
+                url = "https://github.com/vlax03/drift-android/releases/download/models-v3/decoder.int8.onnx",
+                expectedSha256 = "4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41"
+            ),
+            ModelAsset(
+                relativePath = "parakeet/joiner.int8.onnx",
+                url = "https://github.com/vlax03/drift-android/releases/download/models-v3/joiner.int8.onnx",
+                expectedSha256 = "77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428"
+            ),
+            ModelAsset(
+                relativePath = "parakeet/tokens.txt",
+                url = "https://github.com/vlax03/drift-android/releases/download/models-v3/tokens.txt",
+                expectedSha256 = "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d"
+            ),
+            ModelAsset(
+                relativePath = "pyannote_segmentation.int8.onnx",
+                url = "https://github.com/vlax03/drift-android/releases/download/models-v3/pyannote_segmentation.int8.onnx",
+                expectedSha256 = "d582f4b4c6b48205de7e0643c57df0df5615a3c176189be3fc461e9d18827b5d"
+            ),
+            ModelAsset(
+                relativePath = "speaker_en_eres2net.onnx",
+                url = "https://github.com/vlax03/drift-android/releases/download/models-v3/speaker_en_eres2net.onnx",
+                expectedSha256 = "c4947caf150b8502fdd75bbe4089b971ab1ec42e90ee3ba547faca2cde44d9ee"
+            ),
+            ModelAsset(
+                relativePath = "voxlock/enroll.onnx",
+                url = "https://github.com/vlax03/drift-android/releases/download/models-v3/enroll.onnx",
+                expectedSha256 = "5d06048c156bb8cd422d29848e6d38fb26a7b39f6f7fd92eccf2a6ed1ce003c6"
+            ),
+            ModelAsset(
+                relativePath = "voxlock/chunk_int8.onnx",
+                url = "https://github.com/vlax03/drift-android/releases/download/models-v3/chunk_int8.onnx",
+                expectedSha256 = "df61a9d0062b0adbcf1182302b1eb8b815f15ac47ea4923e8e164c1aff64121d"
+            )
+        )
+
+        val HEAVY_ASR_ASSETS: List<ModelAsset> = listOf(
+            ModelAsset(
+                relativePath = "parakeet_fp16/encoder.fp16.onnx",
+                url = "https://github.com/vlax03/drift-android/releases/download/models-v3-heavy/encoder.fp16.onnx",
+                expectedSha256 = "bb1cc16e8223472b36bd637e2f77725d62b9895eaf609fec6cc91183e2753e38"
+            ),
+            ModelAsset(
+                relativePath = "parakeet_fp16/decoder.fp16.onnx",
+                url = "https://github.com/vlax03/drift-android/releases/download/models-v3-heavy/decoder.fp16.onnx",
+                expectedSha256 = "45b04b71eb29dddeeb560e13a515291615bc541f8f5e9e336004956c0ce1a538"
+            ),
+            ModelAsset(
+                relativePath = "parakeet_fp16/joiner.fp16.onnx",
+                url = "https://github.com/vlax03/drift-android/releases/download/models-v3-heavy/joiner.fp16.onnx",
+                expectedSha256 = "5d9d840eff9a3f3724ebce6d84c52038ee4664a08955c5a69d277f2d9733f9b1"
+            )
+        )
 
         internal fun formatManifestContent(entries: List<Triple<String, Long, String>>): String =
             entries.joinToString("\n") { (path, size, sha) -> "$path=$size:$sha" }
