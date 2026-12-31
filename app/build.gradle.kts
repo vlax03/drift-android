@@ -96,7 +96,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
 
     // Native Google Account & Google Drive OAuth authorization
-    implementation("com.google.android.gms:play-services-auth:21.3.0")
+    implementation("com.google.android.gms:play-services-auth:22.0.0")
 
     // Charging-triggered background transcription queue
     implementation("androidx.work:work-runtime-ktx:2.10.1")
